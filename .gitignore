@@ -1,1 +1,7 @@
 build
+
+# Build outputs, local Python environments and editor scratch
+out
+.venv-win
+.venv-linux
+.zcode

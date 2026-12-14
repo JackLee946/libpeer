@@ -10,7 +10,7 @@
 #include "psa/crypto.h"
 #endif
 
-#include <sys/select.h>
+#include "compat.h"
 #include "config.h"
 #include "ports.h"
 #include "ssl_transport.h"
@@ -20,20 +20,31 @@ static int ssl_transport_mbedtls_recv_timeout(void* ctx, unsigned char* buf, siz
   int ret;
   fd_set read_fds;
   struct timeval tv;
+  TcpSocket* tcp_socket = (TcpSocket*)ctx;
+
+  if (!SOCKET_IS_VALID(tcp_socket->fd)) {
+    return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+  }
+
   tv.tv_sec = timeout / 1000;
   tv.tv_usec = (timeout % 1000) * 1000;
 
   FD_ZERO(&read_fds);
-  FD_SET(((TcpSocket*)ctx)->fd, &read_fds);
+  FD_SET(tcp_socket->fd, &read_fds);
 
-  ret = select(((TcpSocket*)ctx)->fd + 1, &read_fds, NULL, NULL, &tv);
+#if CONFIG_USE_WINDOWS
+  // Winsock ignores nfds and tracks socket handles rather than a bitmap.
+  ret = select(0, &read_fds, NULL, NULL, &tv);
+#else
+  ret = select(tcp_socket->fd + 1, &read_fds, NULL, NULL, &tv);
+#endif
   if (ret < 0) {
     return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
   } else if (ret == 0) {
     return MBEDTLS_ERR_SSL_TIMEOUT;
   } else {
-    if (FD_ISSET(((TcpSocket*)ctx)->fd, &read_fds)) {
-      ret = tcp_socket_recv((TcpSocket*)ctx, buf, len);
+    if (FD_ISSET(tcp_socket->fd, &read_fds)) {
+      ret = tcp_socket_recv(tcp_socket, buf, len);
     }
   }
 

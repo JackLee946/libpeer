@@ -12,6 +12,23 @@
 #include <zephyr/posix/unistd.h>
 #elif CONFIG_USE_LWIP
 #include <lwip/sockets.h>
+#elif CONFIG_USE_WINDOWS
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+// Winsock declares the socket length parameter as int; provide the POSIX name
+// so the shared socket code compiles unchanged.
+#ifndef HAVE_SOCKLEN_T
+typedef int socklen_t;
+#define HAVE_SOCKLEN_T 1
+#endif
+#ifndef _SSIZE_T_DEFINED
+typedef SSIZE_T ssize_t;
+#define _SSIZE_T_DEFINED 1
+#endif
 #else
 #include <arpa/inet.h>
 #include <sys/socket.h>

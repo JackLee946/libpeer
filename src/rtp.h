@@ -6,6 +6,9 @@
 #ifdef __BYTE_ORDER
 #define __BIG_ENDIAN 4321
 #define __LITTLE_ENDIAN 1234
+#elif defined(_WIN32)
+// MSVC/Windows SDK has no <endian.h>; the byte-order macros are unused here
+// (network order is handled through htons/htonl in address.h).
 #elif __APPLE__
 #include <machine/endian.h>
 #else
@@ -40,8 +43,13 @@ typedef struct RtpHeader {
   uint16_t seq_number;
   uint32_t timestamp;
   uint32_t ssrc;
-  uint32_t csrc[0];
-
+  /*
+   * CSRC identifiers are not used anywhere in this implementation. The member is
+   * omitted rather than declared as csrc[0]: MSVC rejects a trailing zero-length
+   * array when the enclosing struct (RtpPacket) itself ends in a zero-length
+   * array (error C2229). Omitting it keeps sizeof(RtpHeader) == 12, which all the
+   * size arithmetic below relies on.
+   */
 } RtpHeader;
 
 static inline void rtp_header_init(RtpHeader* header, uint8_t type) {
@@ -62,6 +70,15 @@ typedef struct RtpPacket {
   uint8_t payload[0];
 
 } RtpPacket;
+
+/* The RTP header is overlaid on wire bytes; keep the 12-byte layout exact. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(RtpHeader) == 12, "RtpHeader must be 12 bytes");
+_Static_assert(sizeof(RtpPacket) == 12, "RtpPacket must be 12 bytes");
+#elif defined(_MSC_VER)
+static_assert(sizeof(RtpHeader) == 12, "RtpHeader must be 12 bytes");
+static_assert(sizeof(RtpPacket) == 12, "RtpPacket must be 12 bytes");
+#endif
 
 typedef struct RtpMap {
   int pt_h264;

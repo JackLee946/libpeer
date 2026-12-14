@@ -1,3 +1,5 @@
+#include <errno.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -7,6 +9,13 @@
 #if CONFIG_USE_USRSCTP
 #include <usrsctp.h>
 #endif
+
+/*
+ * usrsctp_connect() on a non-blocking AF_CONN socket reports an in-progress
+ * connection through errno. usrsctp has its own errno mapping: on Windows it
+ * redefines EINPROGRESS as WSAEINPROGRESS (10036), not WSAEWOULDBLOCK (10035).
+ * usrsctp.h is included above, so use EINPROGRESS and let its definition apply.
+ */
 
 static const uint32_t crc32c_table[256] = {
     0x00000000L, 0xF26B8303L, 0xE13B70F7L, 0x1350F3F4L,
@@ -198,6 +207,9 @@ void sctp_add_stream_mapping(Sctp* sctp, const char* label, uint16_t sid) {
 }
 
 void sctp_parse_data_channel_open(Sctp* sctp, uint16_t sid, char* data, size_t length) {
+  // Bounds the label copy below; matches SctpStreamEntry.label.
+  char label_str[SCTP_MAX_LABEL_LENGTH + 1];
+
   if (length < 12)
     return;  // Not enough data for a DATA_CHANNEL_OPEN message
 
@@ -209,10 +221,14 @@ void sctp_parse_data_channel_open(Sctp* sctp, uint16_t sid, char* data, size_t l
     if (length < 12 + label_length + protocol_length)
       return;
 
+    if (label_length > SCTP_MAX_LABEL_LENGTH) {
+      LOGE("DATA_CHANNEL_OPEN label too long: %u", (unsigned)label_length);
+      return;
+    }
+
     char* label = (char*)(data + 12);
 
     // copy and null-terminate
-    char label_str[label_length + 1];
     memcpy(label_str, label, label_length);
     label_str[label_length] = '\0';
 
@@ -352,7 +368,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         init_ack->number_of_inbound_streams = 0xffff;
         init_ack->initial_tsn = htonl(sctp->tsn);
 
-        SctpChunkParam* param = init_ack->param;
+        SctpChunkParam* param = sctp_init_chunk_param(init_ack);
 
         param->type = htons(SCTP_PARAM_STATE_COOKIE);
         param->length = htons(8);
@@ -370,8 +386,21 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         int type;
         // find cookie
         uint8_t* cookie = NULL;
+        size_t param_area_len;
         cookie = (uint8_t*)&init_ack->param[0];
-        for (int i = 0; i < init_ack->common.length - 20; i += 2) {
+        /*
+         * The chunk length is network order. Walking the parameter area in 2-byte
+         * steps can read one byte short of the final parameter, so stop before the
+         * end of the chunk and let the explicit end check below reject a truncated
+         * or missing cookie.
+         */
+        param_area_len = ntohs(init_ack->common.length);
+        if (param_area_len <= offsetof(SctpInitChunk, param)) {
+          LOGE("SCTP_INIT_ACK has no parameter area");
+          return;
+        }
+        param_area_len -= offsetof(SctpInitChunk, param);
+        for (size_t i = 0; i + 4 <= param_area_len; i += 2) {
           type = ntohs(*(uint16_t*)&cookie[i]);
           // find cookie param
           if (type == 0x07) {
@@ -380,13 +409,33 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
           }
         }
 
+        if (param == NULL) {
+          LOGE("SCTP_INIT_ACK missing STATE_COOKIE parameter");
+          return;
+        }
+
+        {
+          uint16_t param_len = ntohs(param->length);
+          if (param_len <= sizeof(SctpChunkParam) || param_len > param_area_len - (size_t)((uint8_t*)param - cookie)) {
+            LOGE("SCTP_INIT_ACK invalid cookie length %u", (unsigned)param_len);
+            return;
+          }
+          if (param_len > sizeof(sctp->buf)) {
+            LOGE("SCTP_INIT_ACK cookie too large");
+            return;
+          }
+        }
+
         cookie_echo->common.type = SCTP_COOKIE_ECHO;
         cookie_echo->common.flags = 0x00;
-        // cookie echo: type + flag + length (4 bytes) + cookie
-        cookie_echo->common.length = htons(ntohs(param->length));
-        // param: type + length (4 bytes) + cookie
-        memcpy(cookie_echo->cookie, param->value, ntohs(param->length) - 4);
-        length = ntohs(cookie_echo->common.length) + sizeof(SctpHeader);
+        {
+          uint16_t param_len = ntohs(param->length);
+          // cookie echo: type + flag + length (4 bytes) + cookie
+          cookie_echo->common.length = htons(param_len);
+          // param: type + length (4 bytes) + cookie
+          memcpy(cookie_echo->cookie, param->value, param_len - sizeof(SctpChunkParam));
+          length = param_len + sizeof(SctpHeader);
+        }
       } break;
       case SCTP_SACK:
         if (chunk_len < sizeof(SctpSackChunk)) {
@@ -496,7 +545,7 @@ static int sctp_handle_incoming_data(Sctp* sctp, char* data, size_t len, uint32_
     case DATA_CHANNEL_PPID_DOMSTRING_PARTIAL:
     case DATA_CHANNEL_PPID_BINARY_PARTIAL:
 
-      LOGD("Got message (size = %ld)", len);
+      LOGD("Got message (size = %d)", (int)len);
       if (sctp->onmessage) {
         sctp->onmessage(data, len, sctp->userdata, sid);
       }
@@ -594,6 +643,14 @@ int sctp_create_association(Sctp* sctp, DtlsSrtp* dtls_srtp) {
     return -1;
   }
 
+  /*
+   * Publish the socket before configuring it. Several failure paths below call
+   * sctp_destroy_association(), which shuts down sctp->sock; leaving it unset
+   * until after the do/while leaks the socket and leaves sendv failing with a
+   * stale handle.
+   */
+  sctp->sock = sock;
+
   do {
     if (usrsctp_set_non_blocking(sock, 1) < 0) {
       LOGE("usrsctp_set_non_blocking failed");
@@ -663,7 +720,7 @@ int sctp_create_association(Sctp* sctp, DtlsSrtp* dtls_srtp) {
     ret = usrsctp_connect(sock, (struct sockaddr*)&rconn, sizeof(struct sockaddr_conn));
 
     if (ret < 0 && errno != EINPROGRESS) {
-      LOGE("connect error");
+      LOGE("connect error: ret=%d errno=%d", ret, errno);
       break;
     }
 
@@ -676,7 +733,6 @@ int sctp_create_association(Sctp* sctp, DtlsSrtp* dtls_srtp) {
     return -1;
   }
 
-  sctp->sock = sock;
 #else
   // send SCTP_INIT
   int length = 0;

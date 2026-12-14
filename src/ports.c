@@ -1,27 +1,42 @@
 #include <errno.h>
 #include <string.h>
+
+#include "config.h"
+#include "ports.h"
+
+#if CONFIG_USE_LWIP
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
-
-#include "config.h"
-
-#if CONFIG_USE_LWIP
 #include "lwip/ip_addr.h"
 #include "lwip/netdb.h"
 #include "lwip/netif.h"
 #include "lwip/sys.h"
 #elif CONFIG_USE_ZEPHYR
+#include <sys/time.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/posix/netdb.h>
+#elif CONFIG_USE_WINDOWS
+/*
+ * ports.h pulls in address.h, which brings in winsock2.h/ws2tcpip.h/windows.h.
+ * iphlpapi.h depends on the Windows base types declared there, so it must come
+ * after ports.h rather than alongside the other platform headers.
+ */
+#include <iphlpapi.h>
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "ws2_32.lib")
 #else
+#include <sys/time.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <sys/ioctl.h>
 #endif
 
-#include "ports.h"
 #include "utils.h"
 
 int ports_get_host_addr(Address* addr, const char* iface_prefix) {
@@ -77,6 +92,107 @@ int ports_get_host_addr(Address* addr, const char* iface_prefix) {
   addr_set_port(addr, port);
   addr->sin.sin_addr = *ifaddr;
   ret = 1;
+#elif CONFIG_USE_WINDOWS
+  /*
+   * Enumerate adapters with GetAdaptersAddresses. The selection rules mirror the
+   * POSIX branch: honour an explicit interface prefix, otherwise take the first
+   * adapter that is up and is not a loopback, and skip addresses without a
+   * usable unicast entry.
+   */
+  ULONG size = 0;
+  ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+  IP_ADAPTER_ADDRESSES* adapters = NULL;
+  IP_ADAPTER_ADDRESSES* adapter;
+  ULONG status;
+  uint16_t port = addr->port;
+  int attempts;
+
+  for (attempts = 0; attempts < 3; attempts++) {
+    status = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, NULL, &size);
+    if (status != ERROR_BUFFER_OVERFLOW) {
+      LOGE("GetAdaptersAddresses size query failed: %lu", (unsigned long)status);
+      return -1;
+    }
+
+    adapters = (IP_ADAPTER_ADDRESSES*)malloc(size);
+    if (adapters == NULL) {
+      LOGE("Failed to allocate adapter list");
+      return -1;
+    }
+
+    status = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, adapters, &size);
+    if (status == NO_ERROR) {
+      break;
+    }
+
+    free(adapters);
+    adapters = NULL;
+    if (status != ERROR_BUFFER_OVERFLOW) {
+      LOGE("GetAdaptersAddresses failed: %lu", (unsigned long)status);
+      return -1;
+    }
+  }
+
+  if (adapters == NULL) {
+    LOGE("GetAdaptersAddresses failed after retries");
+    return -1;
+  }
+
+  for (adapter = adapters; adapter != NULL && ret == 0; adapter = adapter->Next) {
+    IP_ADAPTER_UNICAST_ADDRESS* unicast;
+
+    if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+      continue;
+    }
+
+    if (adapter->OperStatus != IfOperStatusUp) {
+      continue;
+    }
+
+    if (iface_prefix && strlen(iface_prefix) > 0) {
+      char friendly[256];
+      size_t i;
+      if (WideCharToMultiByte(CP_UTF8, 0, adapter->FriendlyName, -1, friendly, sizeof(friendly), NULL, NULL) <= 0) {
+        continue;
+      }
+      for (i = 0; friendly[i]; i++) {
+        friendly[i] = (char)tolower((unsigned char)friendly[i]);
+      }
+      if (strncmp(friendly, iface_prefix, strlen(iface_prefix)) != 0) {
+        continue;
+      }
+    }
+
+    for (unicast = adapter->FirstUnicastAddress; unicast != NULL; unicast = unicast->Next) {
+      if (unicast->Address.lpSockaddr == NULL) {
+        continue;
+      }
+
+      if (unicast->Address.lpSockaddr->sa_family != addr->family) {
+        continue;
+      }
+
+      switch (unicast->Address.lpSockaddr->sa_family) {
+        case AF_INET6:
+          memcpy(&addr->sin6, unicast->Address.lpSockaddr, sizeof(struct sockaddr_in6));
+          addr_set_port(addr, port);
+          ret = 1;
+          break;
+        case AF_INET:
+        default:
+          memcpy(&addr->sin, unicast->Address.lpSockaddr, sizeof(struct sockaddr_in));
+          addr_set_port(addr, port);
+          ret = 1;
+          break;
+      }
+
+      if (ret) {
+        break;
+      }
+    }
+  }
+
+  free(adapters);
 #else
 
   struct ifaddrs *ifaddr, *ifa;
@@ -169,14 +285,35 @@ int ports_resolve_addr(const char* host, Address* addr) {
 }
 
 uint32_t ports_get_epoch_time() {
+#if CONFIG_USE_WINDOWS
+  /*
+   * Full epoch milliseconds overflow uint32_t, but every consumer only uses
+   * differences (binding request deadlines, keepalive intervals), so a monotonic
+   * millisecond clock is equivalent and avoids the 2038 wrap of time_t seconds.
+   */
+  static LARGE_INTEGER frequency;
+  static int initialized = 0;
+  LARGE_INTEGER counter;
+
+  if (!initialized) {
+    QueryPerformanceFrequency(&frequency);
+    initialized = 1;
+  }
+
+  QueryPerformanceCounter(&counter);
+  return (uint32_t)((counter.QuadPart * 1000) / frequency.QuadPart);
+#else
   struct timeval tv;
   gettimeofday(&tv, NULL);
   return (uint32_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+#endif
 }
 
 void ports_sleep_ms(int ms) {
 #if CONFIG_USE_LWIP
   sys_msleep(ms);
+#elif CONFIG_USE_WINDOWS
+  Sleep((DWORD)ms);
 #else
   usleep(ms * 1000);
 #endif

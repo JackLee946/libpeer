@@ -4,9 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "base64.h"
+#include "compat.h"
 #include "ice.h"
 #include "socket.h"
 #include "stun.h"

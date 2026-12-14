@@ -3,8 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
 
+#include "compat.h"
 #include "ice.h"
 #include "mdns.h"
 #include "ports.h"

@@ -3,15 +3,35 @@
 
 #include "address.h"
 
+/*
+ * A socket descriptor is an int on POSIX but a 64-bit handle (SOCKET) on Win64,
+ * where the only invalid value is INVALID_SOCKET (~0) and descriptors are
+ * unsigned. Keep it behind a type and a predicate so 64-bit Windows does not
+ * silently truncate the handle and so validity checks are portable.
+ */
+#if CONFIG_USE_WINDOWS
+typedef SOCKET SocketHandle;
+#define SOCKET_INVALID INVALID_SOCKET
+#define SOCKET_IS_VALID(fd) ((fd) != INVALID_SOCKET)
+#else
+typedef int SocketHandle;
+#define SOCKET_INVALID (-1)
+#define SOCKET_IS_VALID(fd) ((fd) >= 0)
+#endif
+
 typedef struct UdpSocket {
-  int fd;
+  SocketHandle fd;
   Address bind_addr;
 } UdpSocket;
 
 typedef struct TcpSocket {
-  int fd;
+  SocketHandle fd;
   Address bind_addr;
 } TcpSocket;
+
+int socket_global_init();
+void socket_global_deinit();
+const char* socket_last_error_string();
 
 int udp_socket_open(UdpSocket* udp_socket, int family, int port);
 

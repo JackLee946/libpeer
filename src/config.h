@@ -19,6 +19,16 @@
 #define CONFIG_USE_LWIP 0
 #endif
 
+// Windows (Winsock2) backend. Defined automatically for any MSVC/MinGW target,
+// and can be forced/disabled explicitly by the build system.
+#ifndef CONFIG_USE_WINDOWS
+#ifdef _WIN32
+#define CONFIG_USE_WINDOWS 1
+#else
+#define CONFIG_USE_WINDOWS 0
+#endif
+#endif
+
 #ifndef CONFIG_MBEDTLS_DEBUG
 #define CONFIG_MBEDTLS_DEBUG 0
 #endif

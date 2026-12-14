@@ -119,7 +119,13 @@ typedef struct SctpInitChunk {
   uint16_t number_of_outbound_streams;
   uint16_t number_of_inbound_streams;
   uint32_t initial_tsn;
-  SctpChunkParam param[0];
+  /*
+   * Variable chunk parameters start here. Declared as bytes rather than
+   * SctpChunkParam[0]: SctpChunkParam ends in a zero-length array, and MSVC
+   * rejects an array of such types (error C2229). Use sctp_init_chunk_param()
+   * to view this area as parameters.
+   */
+  uint8_t param[0];
 
 } SctpInitChunk;
 
@@ -127,6 +133,33 @@ typedef struct SctpCookieEchoChunk {
   SctpChunkCommon common;
   uint8_t cookie[0];
 } SctpCookieEchoChunk;
+
+/*
+ * These structures are overlaid directly on wire bytes, so their layout must
+ * stay byte-exact. Assert it at compile time: a zero-length array contributes
+ * nothing to sizeof, and these values encode that assumption.
+ */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define SCTP_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#elif defined(_MSC_VER)
+#define SCTP_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define SCTP_STATIC_ASSERT(cond, msg) /* not supported */
+#endif
+
+SCTP_STATIC_ASSERT(sizeof(SctpChunkCommon) == 4, "SctpChunkCommon must be 4 bytes");
+SCTP_STATIC_ASSERT(sizeof(SctpHeader) == 12, "SctpHeader must be 12 bytes");
+SCTP_STATIC_ASSERT(sizeof(SctpPacket) == 12, "SctpPacket must be 12 bytes");
+SCTP_STATIC_ASSERT(sizeof(SctpChunkParam) == 4, "SctpChunkParam must be 4 bytes");
+SCTP_STATIC_ASSERT(sizeof(SctpDataChunk) == 12, "SctpDataChunk must be 12 bytes");
+SCTP_STATIC_ASSERT(sizeof(SctpSackChunk) == 16, "SctpSackChunk must be 16 bytes");
+SCTP_STATIC_ASSERT(sizeof(SctpInitChunk) == 20, "SctpInitChunk must be 20 bytes");
+SCTP_STATIC_ASSERT(sizeof(SctpCookieEchoChunk) == 4, "SctpCookieEchoChunk must be 4 bytes");
+
+/* View the SctpInitChunk variable parameter area as chunk parameters. */
+static inline SctpChunkParam* sctp_init_chunk_param(SctpInitChunk* chunk) {
+  return (SctpChunkParam*)chunk->param;
+}
 
 #endif
 
@@ -141,10 +174,11 @@ typedef enum SctpDataPpid {
 } SctpDataPpid;
 
 #define SCTP_MAX_STREAMS 5
+#define SCTP_MAX_LABEL_LENGTH 32
 
 typedef struct {
-  char label[32];  // Stream label
-  uint16_t sid;    // Stream ID
+  char label[SCTP_MAX_LABEL_LENGTH];  // Stream label
+  uint16_t sid;                       // Stream ID
 } SctpStreamEntry;
 
 typedef struct {

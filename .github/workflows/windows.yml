@@ -1,0 +1,48 @@
+name: windows
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    runs-on: windows-2019
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [Win32, x64]
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    # mbedtls 4.x keeps its crypto implementation in the TF-PSA-Crypto submodule
+    # and needs a few Python packages to generate sources. GEN_FILES defaults to
+    # OFF on Windows hosts, so the build sets it explicitly and needs these.
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install mbedtls generation dependencies
+      run: python -m pip install "jsonschema>=3.2.0" "Jinja2>=2.10.3"
+
+    - name: Locate Python
+      id: python
+      shell: pwsh
+      run: |
+        $exe = (Get-Command python).Source
+        "path=$exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+    - name: Configure
+      run: >
+        cmake -S . -B build
+        -G "Visual Studio 16 2019"
+        -A ${{ matrix.arch }}
+        -DENABLE_TESTS=ON
+        -DPython3_EXECUTABLE="${{ steps.python.outputs.path }}"
+
+    - name: Build
+      run: cmake --build build --config Release --parallel
+
+    - name: Run loopback peer connection test
+      run: .\build\tests\Release\test_peer_connection_loop.exe

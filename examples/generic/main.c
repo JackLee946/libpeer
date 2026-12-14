@@ -1,12 +1,57 @@
-#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <pthread.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
 
 #include "peer.h"
 #include "reader.h"
+
+#if defined(_WIN32)
+/* Minimal Win32 stand-ins for the pthread primitives used below. */
+typedef HANDLE thread_t;
+
+static void sleep_ms(int ms) {
+  Sleep((DWORD)ms);
+}
+
+static int thread_create(thread_t* thread, void* (*fn)(void*), void* arg) {
+  *thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)fn, arg, 0, NULL);
+  return *thread != NULL ? 0 : -1;
+}
+
+static void thread_join(thread_t thread) {
+  WaitForSingleObject(thread, INFINITE);
+  CloseHandle(thread);
+}
+
+#define thread_exit() return NULL
+
+#else
+
+typedef pthread_t thread_t;
+
+static void sleep_ms(int ms) {
+  usleep(ms * 1000);
+}
+
+static int thread_create(thread_t* thread, void* (*fn)(void*), void* arg) {
+  return pthread_create(thread, NULL, fn, arg);
+}
+
+static void thread_join(thread_t thread) {
+  pthread_join(thread, NULL);
+}
+
+#define thread_exit() pthread_exit(NULL)
+
+#endif
 
 int g_interrupted = 0;
 PeerConnection* g_pc = NULL;
@@ -32,32 +77,51 @@ static void onmessage(char* msg, size_t len, void* user_data, uint16_t sid) {
   }
 }
 
+#if defined(_WIN32)
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+  (void)ctrl_type;
+  g_interrupted = 1;
+  return TRUE;
+}
+
+#define install_signal_handler() SetConsoleCtrlHandler(console_ctrl_handler, TRUE)
+#else
 static void signal_handler(int signal) {
   g_interrupted = 1;
 }
 
+#define install_signal_handler() signal(SIGINT, signal_handler)
+#endif
+
 static void* peer_singaling_task(void* data) {
   while (!g_interrupted) {
     peer_signaling_loop();
-    usleep(1000);
+    sleep_ms(1);
   }
 
-  pthread_exit(NULL);
+  thread_exit();
 }
 
 static void* peer_connection_task(void* data) {
   while (!g_interrupted) {
     peer_connection_loop(g_pc);
-    usleep(1000);
+    sleep_ms(1);
   }
 
-  pthread_exit(NULL);
+  thread_exit();
 }
 
 static uint64_t get_timestamp() {
+#if defined(_WIN32)
+  LARGE_INTEGER frequency, counter;
+  QueryPerformanceFrequency(&frequency);
+  QueryPerformanceCounter(&counter);
+  return (uint64_t)((counter.QuadPart * 1000) / frequency.QuadPart);
+#else
   struct timeval tv;
   gettimeofday(&tv, NULL);
   return tv.tv_sec * 1000 + tv.tv_usec / 1000;
+#endif
 }
 
 void print_usage(const char* prog_name) {
@@ -92,12 +156,12 @@ int main(int argc, char* argv[]) {
   const char* token = NULL;
   int size;
 
-  pthread_t peer_singaling_thread;
-  pthread_t peer_connection_thread;
+  thread_t peer_singaling_thread;
+  thread_t peer_connection_thread;
 
   parse_arguments(argc, argv, &url, &token);
 
-  signal(SIGINT, signal_handler);
+  install_signal_handler();
 
   PeerConfiguration config = {
       .ice_servers = {
@@ -119,8 +183,8 @@ int main(int argc, char* argv[]) {
 
   peer_signaling_connect(url, token, g_pc);
 
-  pthread_create(&peer_connection_thread, NULL, peer_connection_task, NULL);
-  pthread_create(&peer_singaling_thread, NULL, peer_singaling_task, NULL);
+  thread_create(&peer_connection_thread, peer_connection_task, NULL);
+  thread_create(&peer_singaling_thread, peer_singaling_task, NULL);
 
   reader_init();
 
@@ -147,11 +211,11 @@ int main(int argc, char* argv[]) {
         audio_time = curr_time;
       }
     }
-    usleep(1000);
+    sleep_ms(1);
   }
 
-  pthread_join(peer_singaling_thread, NULL);
-  pthread_join(peer_connection_thread, NULL);
+  thread_join(peer_singaling_thread);
+  thread_join(peer_connection_thread);
 
   reader_deinit();
 

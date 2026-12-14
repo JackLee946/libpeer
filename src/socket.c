@@ -4,6 +4,50 @@
 #include "socket.h"
 #include "utils.h"
 
+#if CONFIG_USE_WINDOWS
+#define socket_close_handle(fd) closesocket(fd)
+#else
+#define socket_close_handle(fd) close(fd)
+#endif
+
+static int socket_last_error() {
+#if CONFIG_USE_WINDOWS
+  return WSAGetLastError();
+#else
+  return errno;
+#endif
+}
+
+const char* socket_last_error_string() {
+#if CONFIG_USE_WINDOWS
+  static char buf[128];
+  int err = WSAGetLastError();
+  snprintf(buf, sizeof(buf), "wsa error %d", err);
+  return buf;
+#else
+  return strerror(errno);
+#endif
+}
+
+int socket_global_init() {
+#if CONFIG_USE_WINDOWS
+  WSADATA wsa_data;
+  WORD version = MAKEWORD(2, 2);
+  int ret = WSAStartup(version, &wsa_data);
+  if (ret != 0) {
+    LOGE("WSAStartup failed: %d", ret);
+    return -1;
+  }
+#endif
+  return 0;
+}
+
+void socket_global_deinit() {
+#if CONFIG_USE_WINDOWS
+  WSACleanup();
+#endif
+}
+
 int udp_socket_add_multicast_group(UdpSocket* udp_socket, Address* mcast_addr) {
   int ret = 0;
   struct ip_mreq imreq = {0};
@@ -13,13 +57,13 @@ int udp_socket_add_multicast_group(UdpSocket* udp_socket, Address* mcast_addr) {
   imreq.imr_multiaddr.s_addr = mcast_addr->sin.sin_addr.s_addr;
   imreq.imr_interface.s_addr = INADDR_ANY;
 
-  if ((ret = setsockopt(udp_socket->fd, IPPROTO_IP, IP_MULTICAST_IF, &iaddr, sizeof(struct in_addr))) < 0) {
+  if ((ret = setsockopt(udp_socket->fd, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&iaddr, sizeof(struct in_addr))) < 0) {
     LOGE("Failed to set IP_MULTICAST_IF: %d", ret);
     return ret;
   }
 
-  if ((ret = setsockopt(udp_socket->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &imreq, sizeof(imreq))) < 0) {
-    LOGE("Failed to set IP_ADD_MEMBERSHIP: %d errno=%d", ret, errno);
+  if ((ret = setsockopt(udp_socket->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&imreq, sizeof(imreq))) < 0) {
+    LOGE("Failed to set IP_ADD_MEMBERSHIP: %d errno=%d", ret, socket_last_error());
     return ret;
   }
 
@@ -32,6 +76,7 @@ int udp_socket_open(UdpSocket* udp_socket, int family, int port) {
   struct sockaddr* sa;
   socklen_t sock_len;
 
+  udp_socket->fd = SOCKET_INVALID;
   udp_socket->bind_addr.family = family;
   switch (family) {
     case AF_INET6:
@@ -49,18 +94,19 @@ int udp_socket_open(UdpSocket* udp_socket, int family, int port) {
       udp_socket->bind_addr.sin.sin_family = AF_INET;
       udp_socket->bind_addr.sin.sin_port = htons(port);
       udp_socket->bind_addr.sin.sin_addr.s_addr = htonl(INADDR_ANY);
+      udp_socket->bind_addr.port = ntohs(udp_socket->bind_addr.sin.sin_port);
       sa = (struct sockaddr*)&udp_socket->bind_addr.sin;
       sock_len = sizeof(struct sockaddr_in);
       break;
   }
 
-  if (udp_socket->fd < 0) {
+  if (!SOCKET_IS_VALID(udp_socket->fd)) {
     LOGE("Failed to create socket");
     return -1;
   }
 
   do {
-    if ((ret = setsockopt(udp_socket->fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse))) < 0) {
+    if ((ret = setsockopt(udp_socket->fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse))) < 0) {
       LOGW("reuse failed. ignore");
     }
 
@@ -94,8 +140,9 @@ int udp_socket_open(UdpSocket* udp_socket, int family, int port) {
 }
 
 void udp_socket_close(UdpSocket* udp_socket) {
-  if (udp_socket->fd > 0) {
-    close(udp_socket->fd);
+  if (SOCKET_IS_VALID(udp_socket->fd)) {
+    socket_close_handle(udp_socket->fd);
+    udp_socket->fd = SOCKET_INVALID;
   }
 }
 
@@ -104,7 +151,7 @@ int udp_socket_sendto(UdpSocket* udp_socket, Address* addr, const uint8_t* buf, 
   socklen_t sock_len;
   int ret = -1;
 
-  if (udp_socket->fd < 0) {
+  if (!SOCKET_IS_VALID(udp_socket->fd)) {
     LOGE("sendto before socket init");
     return -1;
   }
@@ -123,8 +170,8 @@ int udp_socket_sendto(UdpSocket* udp_socket, Address* addr, const uint8_t* buf, 
       break;
   }
 
-  if ((ret = sendto(udp_socket->fd, buf, len, 0, sa, sock_len)) < 0) {
-    LOGE("Failed to sendto: %s", strerror(errno));
+  if ((ret = sendto(udp_socket->fd, (const char*)buf, len, 0, sa, sock_len)) < 0) {
+    LOGE("Failed to sendto: %s", socket_last_error_string());
     return -1;
   }
 
@@ -138,11 +185,13 @@ int udp_socket_recvfrom(UdpSocket* udp_socket, Address* addr, uint8_t* buf, int 
   socklen_t sock_len;
   int ret;
 
-  if (udp_socket->fd < 0) {
+  if (!SOCKET_IS_VALID(udp_socket->fd)) {
     LOGE("recvfrom before socket init");
     return -1;
   }
 
+  memset(&sin6, 0, sizeof(sin6));
+  memset(&sin, 0, sizeof(sin));
   switch (udp_socket->bind_addr.family) {
     case AF_INET6:
       sin6.sin6_family = AF_INET6;
@@ -157,8 +206,8 @@ int udp_socket_recvfrom(UdpSocket* udp_socket, Address* addr, uint8_t* buf, int 
       break;
   }
 
-  if ((ret = recvfrom(udp_socket->fd, buf, len, 0, sa, &sock_len)) < 0) {
-    LOGE("Failed to recvfrom: %s", strerror(errno));
+  if ((ret = recvfrom(udp_socket->fd, (char*)buf, len, 0, sa, &sock_len)) < 0) {
+    LOGE("Failed to recvfrom: %s", socket_last_error_string());
     return -1;
   }
 
@@ -166,13 +215,13 @@ int udp_socket_recvfrom(UdpSocket* udp_socket, Address* addr, uint8_t* buf, int 
     switch (udp_socket->bind_addr.family) {
       case AF_INET6:
         addr->family = AF_INET6;
-        addr->port = htons(sin6.sin6_port);
+        addr->port = ntohs(sin6.sin6_port);
         memcpy(&addr->sin6, &sin6, sizeof(struct sockaddr_in6));
         break;
       case AF_INET:
       default:
         addr->family = AF_INET;
-        addr->port = htons(sin.sin_port);
+        addr->port = ntohs(sin.sin_port);
         memcpy(&addr->sin, &sin, sizeof(struct sockaddr_in));
         break;
     }
@@ -193,7 +242,7 @@ int tcp_socket_open(TcpSocket* tcp_socket, int family) {
       break;
   }
 
-  if (tcp_socket->fd < 0) {
+  if (!SOCKET_IS_VALID(tcp_socket->fd)) {
     LOGE("Failed to create socket");
     return -1;
   }
@@ -206,7 +255,7 @@ int tcp_socket_connect(TcpSocket* tcp_socket, Address* addr) {
   struct sockaddr* sa;
   socklen_t sock_len;
 
-  if (tcp_socket->fd < 0) {
+  if (!SOCKET_IS_VALID(tcp_socket->fd)) {
     LOGE("Connect before socket init");
     return -1;
   }
@@ -228,7 +277,7 @@ int tcp_socket_connect(TcpSocket* tcp_socket, Address* addr) {
   addr_to_string(addr, addr_string, sizeof(addr_string));
   LOGI("Connecting to server: %s:%d", addr_string, addr->port);
   if ((ret = connect(tcp_socket->fd, sa, sock_len)) < 0) {
-    LOGE("Failed to connect to server");
+    LOGE("Failed to connect to server: %s", socket_last_error_string());
     return -1;
   }
 
@@ -237,22 +286,23 @@ int tcp_socket_connect(TcpSocket* tcp_socket, Address* addr) {
 }
 
 void tcp_socket_close(TcpSocket* tcp_socket) {
-  if (tcp_socket->fd > 0) {
-    close(tcp_socket->fd);
+  if (SOCKET_IS_VALID(tcp_socket->fd)) {
+    socket_close_handle(tcp_socket->fd);
+    tcp_socket->fd = SOCKET_INVALID;
   }
 }
 
 int tcp_socket_send(TcpSocket* tcp_socket, const uint8_t* buf, int len) {
   int ret;
 
-  if (tcp_socket->fd < 0) {
+  if (!SOCKET_IS_VALID(tcp_socket->fd)) {
     LOGE("sendto before socket init");
     return -1;
   }
 
-  ret = send(tcp_socket->fd, buf, len, 0);
+  ret = send(tcp_socket->fd, (const char*)buf, len, 0);
   if (ret < 0) {
-    LOGE("Failed to send: %s", strerror(errno));
+    LOGE("Failed to send: %s", socket_last_error_string());
     return -1;
   }
   return ret;
@@ -261,14 +311,14 @@ int tcp_socket_send(TcpSocket* tcp_socket, const uint8_t* buf, int len) {
 int tcp_socket_recv(TcpSocket* tcp_socket, uint8_t* buf, int len) {
   int ret;
 
-  if (tcp_socket->fd < 0) {
+  if (!SOCKET_IS_VALID(tcp_socket->fd)) {
     LOGE("recvfrom before socket init");
     return -1;
   }
 
-  ret = recv(tcp_socket->fd, buf, len, 0);
+  ret = recv(tcp_socket->fd, (char*)buf, len, 0);
   if (ret < 0) {
-    LOGE("Failed to recv: %s", strerror(errno));
+    LOGE("Failed to recv: %s", socket_last_error_string());
     return -1;
   }
   return ret;

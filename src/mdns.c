@@ -2,9 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
-#include <unistd.h>
 #include "address.h"
+#include "compat.h"
 #include "socket.h"
 #include "utils.h"
 
@@ -120,9 +119,8 @@ int mdns_resolve_addr(const char* hostname, Address* addr) {
   UdpSocket udp_socket;
   uint8_t buf[256];
   char addr_string[ADDRSTRLEN];
-  struct timeval tv = {1, 0};
   fd_set rfds;
-  int maxfd, send_retry, recv_retry, size, ret;
+  int send_retry, recv_retry, size, ret;
 
   if (udp_socket_open(&udp_socket, AF_INET, MDNS_PORT) < 0) {
     LOGE("Failed to create socket");
@@ -133,18 +131,29 @@ int mdns_resolve_addr(const char* hostname, Address* addr) {
   addr_set_port(&mcast_addr, MDNS_PORT);
   if (udp_socket_add_multicast_group(&udp_socket, &mcast_addr) < 0) {
     LOGE("Failed to add multicast group");
+    udp_socket_close(&udp_socket);
     return -1;
   }
-
-  maxfd = udp_socket.fd;
-  FD_ZERO(&rfds);
 
   for (send_retry = 3; send_retry > 0; send_retry--) {
     size = mdns_build_query(hostname, buf, sizeof(buf));
     udp_socket_sendto(&udp_socket, &mcast_addr, buf, size);
     for (recv_retry = 5; recv_retry > 0; recv_retry--) {
+      /*
+       * select() may modify the timeval it is given, so it has to be rebuilt for
+       * every wait; and the descriptor set must be re-initialised, since after a
+       * wait the set only reports the descriptors that became ready.
+       */
+      struct timeval tv;
+      tv.tv_sec = 1;
+      tv.tv_usec = 0;
+      FD_ZERO(&rfds);
       FD_SET(udp_socket.fd, &rfds);
-      ret = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+#if CONFIG_USE_WINDOWS
+      ret = select(0, &rfds, NULL, NULL, &tv);
+#else
+      ret = select((int)udp_socket.fd + 1, &rfds, NULL, NULL, &tv);
+#endif
 
       if (ret < 0) {
         LOGE("select error");

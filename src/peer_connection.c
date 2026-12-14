@@ -1,9 +1,9 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 #include "agent.h"
+#include "compat.h"
 #include "config.h"
 #include "dtls_srtp.h"
 #include "peer_connection.h"
@@ -65,7 +65,7 @@ static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t 
   DtlsSrtp* dtls_srtp = (DtlsSrtp*)ctx;
   PeerConnection* pc = (PeerConnection*)dtls_srtp->user_data;
 
-  if (pc->agent_ret > 0 && pc->agent_ret <= len) {
+  if (pc->agent_ret > 0 && pc->agent_ret <= (int)len) {
     memcpy(buf, pc->agent_buf, pc->agent_ret);
     return pc->agent_ret;
   }
@@ -74,12 +74,19 @@ static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t 
     ret = agent_recv(&pc->agent, buf, len);
 
     if (ret > 0) {
-      break;
+      return ret;
     }
 
     recv_max++;
   }
-  return ret;
+
+  /*
+   * agent_recv() returns 0 when a datagram was consumed as STUN, and -1 when the
+   * poll timed out. Either way there is no record for mbedtls yet. Returning 0
+   * would be interpreted as the peer closing the connection (MBEDTLS_ERR_SSL_
+   * CONN_EOF), so report a timeout and let the handshake poll again.
+   */
+  return MBEDTLS_ERR_SSL_TIMEOUT;
 }
 
 static int peer_connection_dtls_srtp_send(void* ctx, const uint8_t* buf, size_t len) {

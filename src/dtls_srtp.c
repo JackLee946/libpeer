@@ -1,9 +1,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "address.h"
+#include "compat.h"
 #include "config.h"
 #include "dtls_srtp.h"
 #if CONFIG_MBEDTLS_DEBUG

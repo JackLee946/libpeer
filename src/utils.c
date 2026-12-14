@@ -4,6 +4,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "config.h"
+#if CONFIG_USE_WINDOWS
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+#pragma comment(lib, "advapi32.lib")
+#endif
 #include "mbedtls/md.h"
 #include "mbedtls/version.h"
 #if MBEDTLS_VERSION_NUMBER >= 0x04000000
@@ -18,7 +27,45 @@ void utils_random_string(char* s, const int len) {
       "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
       "abcdefghijklmnopqrstuvwxyz";
 
-  srand(time(NULL));
+  /*
+   * ICE ufrag/pwd are the short-term credentials that authenticate STUN, so they
+   * have to come from a real random source. The previous implementation seeded
+   * rand() with time(NULL) on every call, which made credentials predictable and
+   * repeat within the same second. Use the platform CSPRNG, falling back to a
+   * seeded PRNG only if it is unavailable.
+   */
+  {
+    unsigned char raw[64];
+    int have_random = 0;
+
+    if (len <= (int)sizeof(raw)) {
+#if CONFIG_USE_WINDOWS
+      HCRYPTPROV provider = 0;
+      if (CryptAcquireContext(&provider, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+        if (CryptGenRandom(provider, (DWORD)len, raw)) {
+          have_random = 1;
+        }
+        CryptReleaseContext(provider, 0);
+      }
+#else
+      FILE* fp = fopen("/dev/urandom", "rb");
+      if (fp != NULL) {
+        if (fread(raw, 1, (size_t)len, fp) == (size_t)len) {
+          have_random = 1;
+        }
+        fclose(fp);
+      }
+#endif
+    }
+
+    if (have_random) {
+      for (i = 0; i < len; ++i) {
+        s[i] = alphanum[raw[i] % (sizeof(alphanum) - 1)];
+      }
+      s[len] = '\0';
+      return;
+    }
+  }
 
   for (i = 0; i < len; ++i) {
     s[i] = alphanum[rand() % (sizeof(alphanum) - 1)];

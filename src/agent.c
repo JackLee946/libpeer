@@ -1,11 +1,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
-#include <unistd.h>
 
 #include "agent.h"
 #include "base64.h"
+#include "compat.h"
 #include "ice.h"
 #include "ports.h"
 #include "socket.h"
@@ -25,18 +24,27 @@ void agent_clear_candidates(Agent* agent) {
 
 int agent_create(Agent* agent) {
   int ret;
+
+  /*
+   * Initialise every descriptor to a known-invalid value first. The caller may
+   * pass uninitialised storage, and agent_destroy() closes whatever looks valid;
+   * an uninitialised handle would be closed as if it were a real socket.
+   */
+  agent->udp_sockets[0].fd = SOCKET_INVALID;
+  agent->udp_sockets[1].fd = SOCKET_INVALID;
+
   if ((ret = udp_socket_open(&agent->udp_sockets[0], AF_INET, 0)) < 0) {
     LOGE("Failed to create UDP socket.");
     return ret;
   }
-  LOGI("create IPv4 UDP socket: %d", agent->udp_sockets[0].fd);
+  LOGI("create IPv4 UDP socket: %d", (int)agent->udp_sockets[0].fd);
 
 #if CONFIG_IPV6
   if ((ret = udp_socket_open(&agent->udp_sockets[1], AF_INET6, 0)) < 0) {
     LOGE("Failed to create IPv6 UDP socket.");
     return ret;
   }
-  LOGI("create IPv6 UDP socket: %d", agent->udp_sockets[1].fd);
+  LOGI("create IPv6 UDP socket: %d", (int)agent->udp_sockets[1].fd);
 #endif
 
   agent_clear_candidates(agent);
@@ -46,12 +54,12 @@ int agent_create(Agent* agent) {
 }
 
 void agent_destroy(Agent* agent) {
-  if (agent->udp_sockets[0].fd > 0) {
+  if (SOCKET_IS_VALID(agent->udp_sockets[0].fd)) {
     udp_socket_close(&agent->udp_sockets[0]);
   }
 
 #if CONFIG_IPV6
-  if (agent->udp_sockets[1].fd > 0) {
+  if (SOCKET_IS_VALID(agent->udp_sockets[1].fd)) {
     udp_socket_close(&agent->udp_sockets[1]);
   }
 #endif
@@ -60,7 +68,13 @@ void agent_destroy(Agent* agent) {
 static int agent_socket_recv(Agent* agent, Address* addr, uint8_t* buf, int len) {
   int ret = -1;
   int i = 0;
+  int socket_count = 0;
+#if CONFIG_USE_WINDOWS
+  // Winsock ignores the nfds argument and fd_set holds SOCKET values.
+  SocketHandle maxfd = SOCKET_INVALID;
+#else
   int maxfd = -1;
+#endif
   fd_set rfds;
   struct timeval tv;
   int addr_type[] = {
@@ -74,22 +88,40 @@ static int agent_socket_recv(Agent* agent, Address* addr, uint8_t* buf, int len)
   tv.tv_usec = AGENT_POLL_TIMEOUT * 1000;
   FD_ZERO(&rfds);
 
-  for (i = 0; i < sizeof(addr_type) / sizeof(addr_type[0]); i++) {
+  socket_count = (int)(sizeof(addr_type) / sizeof(addr_type[0]));
+  for (i = 0; i < socket_count; i++) {
+    if (!SOCKET_IS_VALID(agent->udp_sockets[i].fd)) {
+      continue;
+    }
+    FD_SET(agent->udp_sockets[i].fd, &rfds);
+#if CONFIG_USE_WINDOWS
+    maxfd = 0;
+#else
     if (agent->udp_sockets[i].fd > maxfd) {
       maxfd = agent->udp_sockets[i].fd;
     }
-    if (agent->udp_sockets[i].fd >= 0) {
-      FD_SET(agent->udp_sockets[i].fd, &rfds);
-    }
+#endif
   }
 
+#if CONFIG_USE_WINDOWS
+  ret = select((int)maxfd, &rfds, NULL, NULL, &tv);
+#else
   ret = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+#endif
   if (ret < 0) {
     LOGE("select error");
   } else if (ret == 0) {
     // timeout
   } else {
-    for (i = 0; i < 2; i++) {
+    /*
+     * Scan exactly the descriptors that were added to the set above. Querying
+     * FD_ISSET for a descriptor that was never FD_SET reads past the populated
+     * entries (Winsock tracks a count rather than a bitmap).
+     */
+    for (i = 0; i < socket_count; i++) {
+      if (!SOCKET_IS_VALID(agent->udp_sockets[i].fd)) {
+        continue;
+      }
       if (FD_ISSET(agent->udp_sockets[i].fd, &rfds)) {
         memset(buf, 0, len);
         ret = udp_socket_recvfrom(&agent->udp_sockets[i], addr, buf, len);
@@ -247,6 +279,11 @@ void agent_gather_candidate(Agent* agent, const char* urls, const char* username
   int addr_type[1] = {AF_INET};  // ipv6 no need stun
   Address resolved_addr;
   memset(hostname, 0, sizeof(hostname));
+
+  if (!SOCKET_IS_VALID(agent->udp_sockets[0].fd)) {
+    LOGE("agent has no socket; call agent_create first");
+    return;
+  }
 
   if (urls == NULL) {
     agent_create_host_addr(agent);

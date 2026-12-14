@@ -1,14 +1,13 @@
 #ifndef DISABLE_PEER_SIGNALING
 #include <assert.h>
 #include <cJSON.h>
-#include <signal.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <core_http_client.h>
 #include <core_mqtt.h>
 
 #include "base64.h"
+#include "compat.h"
 #include "config.h"
 #include "peer_signaling.h"
 #include "ports.h"
@@ -45,6 +44,9 @@ typedef struct PeerSignaling {
 
   uint8_t mqtt_buf[CONFIG_MQTT_BUFFER_SIZE];
   uint8_t http_buf[CONFIG_HTTP_BUFFER_SIZE];
+  // The response cannot share http_buf: HTTPClient_Send writes the response
+  // before it has finished reading the request headers out of that buffer.
+  uint8_t http_response_buf[CONFIG_HTTP_BUFFER_SIZE];
 
   char subtopic[TOPIC_MAX_LEN];
   char pubtopic[TOPIC_MAX_LEN];
@@ -165,7 +167,11 @@ static void peer_signaling_on_pub_event(const char* msg, size_t size) {
   req = res = item = result = error = NULL;
   state = peer_connection_get_state(g_ps.pc);
   do {
-    req = cJSON_Parse(msg);
+    /*
+     * MQTT payloads are length-delimited and are not NUL terminated, so parse
+     * with the explicit length instead of letting cJSON scan past the buffer.
+     */
+    req = cJSON_ParseWithLength(msg, size);
     if (!req) {
       error = cJSON_CreateRaw(RPC_ERROR_PARSE_ERROR);
       LOGW("Parse json failed");
@@ -288,8 +294,8 @@ HTTPResponse_t peer_signaling_http_request(const TransportInterface_t* transport
                            "Authorization", strlen("Authorization"), auth, auth_len);
     }
 
-    response.pBuffer = g_ps.http_buf;
-    response.bufferLen = sizeof(g_ps.http_buf);
+    response.pBuffer = g_ps.http_response_buf;
+    response.bufferLen = sizeof(g_ps.http_response_buf);
 
     status = HTTPClient_Send(transport_interface,
                              &request_headers, (uint8_t*)body, body ? body_len : 0, &response, 0);
@@ -514,6 +520,10 @@ int peer_signaling_connect(const char* url, const char* token, PeerConnection* p
   switch (g_ps.proto) {
     case 0: {  // MQTT
       client_id = strrchr(g_ps.path, '/');
+      if (client_id == NULL) {
+        LOGE("MQTT URL has no topic path: %s", g_ps.path);
+        return -1;
+      }
       snprintf(g_ps.client_id, sizeof(g_ps.client_id), "%s", client_id + 1);
       snprintf(g_ps.subtopic, sizeof(g_ps.subtopic), "%s/invoke", g_ps.path);
       snprintf(g_ps.pubtopic, sizeof(g_ps.pubtopic), "%s/result", g_ps.path);
