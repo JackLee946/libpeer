@@ -71,7 +71,7 @@ be picked instead.
 - Build and run the example
 ```bash
 $ sudo apt -y install git cmake wget ffmpeg
-$ git clone --recursive https://github.com/sepfy/libpeer
+$ git clone https://github.com/sepfy/libpeer
 $ cd libpeer
 $ cmake -S . -B build && cmake --build build
 $ wget -O sample.mp4 \
@@ -96,11 +96,14 @@ Windows is supported through a separate CMake path that builds the dependencies
 as subprojects instead of via `ExternalProject`. Both Win32 (x86) and x64 are
 tested with Visual Studio 2019.
 
-mbedtls 4.x keeps its crypto implementation in the TF-PSA-Crypto submodule and
+The dependencies under `third_party/` are tracked in this repository, so a
+plain `git clone` is enough; there are no submodules to initialise.
+
+mbedtls 4.x keeps its crypto implementation in the vendored TF-PSA-Crypto tree and
 generates a few sources at build time, which requires Python packages:
 
 ```bat
-git clone --recursive https://github.com/sepfy/libpeer
+git clone https://github.com/sepfy/libpeer
 cd libpeer
 python -m pip install "jsonschema>=3.2.0" "Jinja2>=2.10.3"
 cmake -S . -B build -G "Visual Studio 16 2019" -A x64 -DENABLE_TESTS=ON

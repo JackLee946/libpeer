@@ -12,8 +12,6 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-      with:
-        submodules: recursive
 
     # mbedtls 4.x keeps its crypto implementation in the TF-PSA-Crypto submodule
     # and needs a few Python packages to generate sources. GEN_FILES defaults to

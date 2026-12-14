@@ -5,3 +5,6 @@ out
 .venv-win
 .venv-linux
 .zcode
+
+# Temporary stash used while vendoring third_party (never committed)
+.vendor-stash/

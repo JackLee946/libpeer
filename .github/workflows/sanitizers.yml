@@ -17,8 +17,6 @@ jobs:
           - UNDEFINED_BEHAVIOR_SANITIZER
     steps:
     - uses: actions/checkout@v4
-      with:
-        submodules: recursive
 
     - name: install
       run: sudo apt-get update && sudo apt-get --no-install-recommends -y install cmake clang

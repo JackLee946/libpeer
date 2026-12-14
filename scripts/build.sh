@@ -68,13 +68,16 @@ if [ "$CLEAN" -eq 1 ]; then
   rm -rf "$BUILD_DIR" "$OUT_DIR"
 fi
 
-# Submodules carry the dependencies; the build cannot configure without them.
-if [ -f "$ROOT_DIR/.gitmodules" ]; then
-  if [ ! -f "$ROOT_DIR/third_party/mbedtls/CMakeLists.txt" ]; then
-    echo ">>> initialising git submodules"
-    git -C "$ROOT_DIR" submodule update --init --recursive
+# The dependencies are vendored in third_party, so nothing needs fetching. Fail
+# early with a clear message if the tree is incomplete (e.g. a partial copy).
+for dep in mbedtls libsrtp usrsctp cJSON coreHTTP coreMQTT; do
+  if [ ! -d "$ROOT_DIR/third_party/$dep" ]; then
+    echo "ERROR: third_party/$dep is missing." >&2
+    echo "       The dependencies are tracked in this repository; re-checkout or" >&2
+    echo "       copy the tree again." >&2
+    exit 1
   fi
-fi
+done
 
 # mbedtls 4.x generates a few sources at build time (error.c,
 # psa_crypto_driver_wrappers.h, ...) and its generator scripts need the Python

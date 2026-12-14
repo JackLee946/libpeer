@@ -122,11 +122,15 @@ if "%CLEAN%"=="1" (
   if exist "%OUT_DIR%" rmdir /S /Q "%OUT_DIR%"
 )
 
-rem Submodules carry the dependencies; the build cannot configure without them.
-if not exist "%ROOT_DIR%\third_party\mbedtls\CMakeLists.txt" (
-  echo ^>^>^> initialising git submodules
-  git -C "%ROOT_DIR%" submodule update --init --recursive
-  if errorlevel 1 goto fail
+rem The dependencies are vendored in third_party, so nothing needs fetching.
+rem Fail early with a clear message if the tree is incomplete.
+for %%D in (mbedtls libsrtp usrsctp cJSON coreHTTP coreMQTT) do (
+  if not exist "%ROOT_DIR%\third_party\%%D" (
+    echo ERROR: third_party\%%D is missing. >&2
+    echo        The dependencies are tracked in this repository; re-checkout or >&2
+    echo        copy the tree again. >&2
+    goto fail
+  )
 )
 
 if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%"
