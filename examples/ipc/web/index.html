@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>libpeer IPC Viewer</title>
+<!--
+  网络摄像机的观看页面。
+
+  与设备端的信令约定（见 examples/ipc/main.c 与 src/peer_signaling.c）：
+    libpeer 始终是 offerer。本页发送 {"method":"offer"} 请求，
+    设备回 {"result":"<SDP>"}，本页把它当作 remote offer 并回 answer。
+
+  topic 由设备 URL 的 path 决定：mqtts://host/public/<id>
+    → 设备订阅 /public/<id>/invoke，发布 /public/<id>/result
+  所以本页也必须用同样的前缀，否则设备收不到任何消息。
+-->
+<script src="mqtt.min.js"></script>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --panel: #161b22;
+    --line: #30363d;
+    --fg: #e6edf3;
+    --dim: #8b949e;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+    --accent: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  /*
+   * 视频区铺满可用空间，正常窗口下不出现页面滚动条。
+   *
+   * 原来的问题是 .stage 用 aspect-ratio: 4/3 撑开高度：1280 宽下光画面就要
+   * 684px，加上 header 和 padding 必然超过视口，必须滚动才能看全。
+   *
+   * 现在的做法：
+   *   - html/body 用 min-height: 100%（不是 height），body 纵向 flex；
+   *   - main 用 min-height: 0 + flex:1 吃掉 header 之外的剩余高度；
+   *   - .stage 不再有固定比例，填满 main 的高度，画面交给 object-fit: contain
+   *     等比缩放，不变形也不裁切。
+   *
+   * 用 min-height 而不是 height 是为了窗口被拉到很小时仍能正常滚动，而不是把
+   * 侧栏内容裁掉、滚不到。body 也不设 overflow: hidden。
+   */
+  html { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+    /*
+     * height: 100% 而不是 min-height —— 只有固定高度才能让 flex 子项
+     * （main）拿到确定的剩余空间，从而把视频区限制在视口内、不撑出滚动条。
+     * 用 min-height 时 body 会被内容撑大（实测多出 32px 的 padding），
+     * 页面就出现滚动条了。
+     *
+     * 窗口太矮的情况由下面的 media query 单独处理。
+     */
+    height: 100%;
+    display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    flex: 0 0 auto;
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px;
+    border: 1px solid var(--line); background: #0b0f14;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .dot.on { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  main {
+    flex: 1 1 auto; min-height: 0;
+    display: grid; grid-template-columns: 1fr 320px; gap: 16px; padding: 16px;
+    overflow: hidden;
+  }
+  /*
+   * 窗口很矮时放弃“铺满”，改为整页滚动。
+   *
+   * 否则在很矮的窗口里，body 固定 100% 高度 + overflow:hidden 会把侧栏底部
+   * 的日志区直接裁掉，滚也滚不到。420px 是经验下限：比它还矮时，让页面
+   * 按正常文档流滚动，内容始终可达。
+   */
+  @media (max-height: 420px) {
+    html { height: auto; }
+    body { height: auto; min-height: 0; overflow: visible; }
+    main { flex: 0 0 auto; min-height: 520px; }
+  }
+
+  /*
+   * 窄屏改成上下两段：视频占一半高度，侧栏自己滚动。
+   * 这样在手机上也不会整页滚动，画面依然完整可见。
+   */
+  @media (max-width: 900px) {
+    main {
+      grid-template-columns: 1fr; grid-template-rows: 1fr auto;
+      gap: 12px; padding: 12px; overflow: hidden;
+    }
+    aside { overflow: auto; max-height: 45vh; }
+  }
+  .stage {
+    position: relative; background: #000; border: 1px solid var(--line);
+    border-radius: 10px; overflow: hidden; min-height: 0;
+  }
+  #remote { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 12px;
+    background: rgba(0, 0, 0, .72); text-align: center; padding: 24px;
+  }
+  .overlay.hidden { display: none; }
+  .overlay p { margin: 0; color: var(--dim); max-width: 420px; }
+  .stats {
+    position: absolute; left: 10px; bottom: 10px; display: flex; gap: 14px;
+    padding: 6px 10px; border-radius: 8px; background: rgba(0, 0, 0, .6);
+    font-family: ui-monospace, monospace; font-size: 12px; color: var(--dim);
+  }
+  .stats b { color: var(--fg); font-weight: 600; }
+  aside {
+    display: flex; flex-direction: column; gap: 12px;
+    min-height: 0; overflow: hidden;
+  }
+  /* 日志那个 fieldset 占满侧栏剩余高度，自身内部滚动，不影响页面。 */
+  aside > fieldset:last-child {
+    flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+  }
+  fieldset {
+    border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+    background: var(--panel); margin: 0; min-width: 0;
+  }
+  legend { padding: 0 6px; font-size: 12px; color: var(--dim); }
+  label { display: block; font-size: 12px; color: var(--dim); margin: 8px 0 4px; }
+  label:first-child { margin-top: 0; }
+  input[type=text] {
+    width: 100%; padding: 7px 9px; font: inherit; font-family: ui-monospace, monospace;
+    font-size: 12px; color: var(--fg); background: #0b0f14;
+    border: 1px solid var(--line); border-radius: 6px;
+  }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  button {
+    padding: 8px 14px; font: inherit; font-size: 13px; cursor: pointer;
+    color: var(--fg); background: #21262d; border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  button:hover:not(:disabled) { background: #30363d; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; }
+  button.primary:hover:not(:disabled) { background: #388bfd; }
+  #log {
+    margin: 0; flex: 1 1 auto; min-height: 80px; overflow: auto; padding: 8px;
+    font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.5;
+    background: #0b0f14; border: 1px solid var(--line); border-radius: 6px;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  .hint { font-size: 11px; color: var(--dim); margin: 6px 0 0; }
+  code { background: #0b0f14; padding: 1px 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>libpeer IPC Viewer</h1>
+  <span class="badge"><span class="dot" id="sigDot"></span><span id="sigText">信令未连接</span></span>
+  <span class="badge"><span class="dot" id="pcDot"></span><span id="pcText">未连接设备</span></span>
+  <span class="badge"><span class="dot" id="dcDot"></span><span id="dcText">数据通道关闭</span></span>
+</header>
+
+<main>
+  <section class="stage">
+    <video id="remote" autoplay playsinline muted></video>
+    <div class="stats">
+      <span>分辨率 <b id="stRes">-</b></span>
+      <span>帧率 <b id="stFps">-</b></span>
+      <span>码率 <b id="stBitrate">-</b></span>
+      <span>接收 <b id="stBytes">0</b></span>
+    </div>
+    <div class="overlay" id="overlay">
+      <p id="overlayText">确认设备已启动，然后点「连接」。</p>
+    </div>
+  </section>
+
+  <aside>
+    <fieldset>
+      <legend>连接</legend>
+      <div class="row">
+        <button class="primary" id="connect">连接</button>
+        <button id="disconnect" disabled>断开</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="unmute">开启声音</button>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>日志</legend>
+      <pre id="log"></pre>
+    </fieldset>
+  </aside>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  /*
+   * libpeer 用 URL 的 path 作为 topic 前缀，设备端 URL 形如
+   * mqtts://broker/public/<id>，所以 topic 必须带 /public/。
+   *
+   * DEVICE_ID 只是这个 demo 约定的默认值，和设备端 IPC_DEVICE_ID 保持一致。
+   * 双方都写死同一个字符串，界面上不需要出现、也不需要传参。
+   * 想区隔多台设备时，用 ?id=xxx 或 ?broker=xxx 覆盖即可。
+   */
+  const TOPIC_PREFIX = "/public/";
+  const DEFAULT_DEVICE_ID = "ipc-demo";
+  const DEFAULT_BROKER = "wss://broker.emqx.io:8084/mqtt";
+
+  const query = new URLSearchParams(location.search);
+  const DEVICE_ID = (query.get("id") || DEFAULT_DEVICE_ID).trim();
+  const BROKER_URL = query.get("broker") || DEFAULT_BROKER;
+
+  const invokeTopic = TOPIC_PREFIX + DEVICE_ID + "/invoke";
+  const resultTopic = TOPIC_PREFIX + DEVICE_ID + "/result";
+
+  let mqttClient = null;
+  let pc = null;
+  let rpcId = 0;
+  let pendingOfferId = null;
+  /* 设备回 -32603 时自动重置一次，只做一次，避免真有人看时来回抢。 */
+  let staleRetried = false;
+
+  // 统计
+  let lastBytes = 0;
+  let lastBytesAt = 0;
+  let frames = 0;
+  let lastFramesAt = 0;
+  let statsTimer = null;
+
+  function log(msg, cls) {
+    const t = new Date().toTimeString().slice(0, 8);
+    const line = document.createElement("span");
+    line.textContent = `[${t}] ${msg}\n`;
+    if (cls) line.style.color = cls === "err" ? "var(--err)" : cls === "ok" ? "var(--ok)" : "var(--dim)";
+    $("log").appendChild(line);
+    $("log").scrollTop = $("log").scrollHeight;
+  }
+
+  function setBadge(dotId, textId, state, text) {
+    const dot = $(dotId);
+    dot.className = "dot" + (state ? " " + state : "");
+    $(textId).textContent = text;
+  }
+
+  function overlay(text) {
+    const el = $("overlay");
+    if (text === null) { el.classList.add("hidden"); return; }
+    el.classList.remove("hidden");
+    $("overlayText").textContent = text;
+  }
+
+  /* -------------------------------------------------------------- 信令 */
+
+  function connect() {
+    staleRetried = false;
+    setBadge("sigDot", "sigText", "warn", "信令连接中…");
+    overlay("正在连接信令服务器…");
+
+    mqttClient = mqtt.connect(BROKER_URL, {
+      clientId: "ipc-viewer-" + Math.random().toString(16).slice(2, 10),
+      clean: true,
+      reconnectPeriod: 3000,
+      connectTimeout: 8000,
+    });
+
+    mqttClient.on("connect", () => {
+      setBadge("sigDot", "sigText", "on", "信令已连接");
+      log("MQTT 已连接", "ok");
+      mqttClient.subscribe(resultTopic, { qos: 0 }, (err) => {
+        if (err) { log("订阅失败: " + err.message, "err"); return; }
+        log("已订阅 " + resultTopic, "ok");
+        requestOffer();
+      });
+    });
+
+    mqttClient.on("message", (_topic, payload) => {
+      onDeviceMessage(payload.toString("utf8"));
+    });
+
+    mqttClient.on("error", (e) => {
+      setBadge("sigDot", "sigText", "err", "信令错误");
+      log("MQTT 错误: " + e.message, "err");
+    });
+
+    mqttClient.on("close", () => {
+      setBadge("sigDot", "sigText", "", "信令已断开");
+    });
+
+    $("connect").disabled = true;
+    $("disconnect").disabled = false;
+  }
+
+  function disconnect() {
+    closePeer();
+    if (mqttClient) { try { mqttClient.end(true); } catch (_) {} mqttClient = null; }
+    setBadge("sigDot", "sigText", "", "信令未连接");
+    setBadge("pcDot", "pcText", "", "未连接设备");
+    setBadge("dcDot", "dcText", "", "数据通道关闭");
+    overlay("已断开。");
+    $("connect").disabled = false;
+    $("disconnect").disabled = true;
+  }
+
+  function sendRpc(method, params) {
+    if (!mqttClient || !mqttClient.connected) { log("信令未就绪", "err"); return null; }
+    const id = ++rpcId;
+    const req = { jsonrpc: "2.0", id, method };
+    if (params !== undefined) req.params = params;
+    mqttClient.publish(invokeTopic, JSON.stringify(req), { qos: 0 });
+    log(`→ ${method} (id ${id})`);
+    return id;
+  }
+
+  /* -------------------------------------------------------------- WebRTC */
+
+  function closePeer() {
+    // 先停掉统计定时器，否则重连后会有多个 interval 同时写同一批元素。
+    if (statsTimer !== null) { clearInterval(statsTimer); statsTimer = null; }
+    if (pc) { try { pc.close(); } catch (_) {} pc = null; }
+    $("remote").srcObject = null;
+    pendingOfferId = null;
+    $("stRes").textContent = "-";
+    $("stFps").textContent = "-";
+    $("stBitrate").textContent = "-";
+    $("stBytes").textContent = "0";
+  }
+
+  function createPeer() {
+    closePeer();
+
+    pc = new RTCPeerConnection({ iceServers: [] });
+
+    // 设备发来的 H.264 视频与 G.711 音频都是 recvonly，本页不采集本地媒体。
+    pc.addTransceiver("video", { direction: "recvonly" });
+    pc.addTransceiver("audio", { direction: "recvonly" });
+
+    /*
+     * 数据通道由设备侧主动开（libpeer 是 offerer，DCEP 的 OPEN 帧必须由它发）。
+     * 页面这边只是接收方，等 ondatachannel 才知道通道建好了。
+     */
+    pc.ondatachannel = (ev) => {
+      const dc = ev.channel;
+      log("数据通道: " + (dc.label || "(no label)"), "ok");
+      const markOpen = () => {
+        setBadge("dcDot", "dcText", "on", "数据通道已开");
+        log("数据通道已开会话", "ok");
+      };
+      const markClosed = () => {
+        setBadge("dcDot", "dcText", "", "数据通道关闭");
+      };
+      if (dc.readyState === "open") {
+        markOpen();
+      } else {
+        dc.onopen = markOpen;
+      }
+      dc.onclose = markClosed;
+      dc.onerror = () => {
+        markClosed();
+        log("数据通道错误", "err");
+      };
+      /* 设备会推一些统计信息过来，顺手记到日志里。 */
+      dc.onmessage = (e) => {
+        if (typeof e.data === "string") log("← " + e.data);
+      };
+    };
+
+    pc.ontrack = (ev) => {
+      const stream = ev.streams[0] || new MediaStream([ev.track]);
+      $("remote").srcObject = stream;
+      log("收到 " + ev.track.kind + " 轨道", "ok");
+      if (ev.track.kind === "video") {
+        /*
+         * 分辨率取 <video> 的实际解码尺寸，而不是 track.getSettings()：
+         * 后者在 ontrack 触发时可能还没填好，会显示 0×0。
+         */
+        const v = $("remote");
+        const setSize = () => {
+          if (v.videoWidth > 0) {
+            $("stRes").textContent = v.videoWidth + "×" + v.videoHeight;
+            // 有真实画面了，遮罩没有存在的必要（connectionState 可能晚一步更新）。
+            overlay(null);
+          }
+        };
+        v.addEventListener("loadedmetadata", setSize);
+        v.addEventListener("resize", setSize);
+        setSize();
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      const st = pc.connectionState;
+      if (st === "connected") {
+        setBadge("pcDot", "pcText", "on", "已连接设备");
+        log("P2P 已连通", "ok");
+        /*
+         * 必须在这里清除遮罩。ontrack 可能在 setRemoteDescription 阶段就
+         * 触发（早于下面那句 "正在建立 P2P 连接…"），所以只靠 ontrack 关闭
+         * 遮罩会被后续的 overlay() 覆盖掉，导致画面已经出来还挂着提示。
+         */
+        overlay(null);
+      } else if (st === "failed") {
+        setBadge("pcDot", "pcText", "err", "连接失败");
+        log("P2P 连接失败（检查防火墙与网络可达性）", "err");
+        overlay("连接失败：设备与浏览器之间无法建立 P2P 通道。\n" +
+                "常见原因是防火墙拦截了设备的 UDP 端口。");
+      } else if (st === "disconnected") {
+        setBadge("pcDot", "pcText", "warn", "连接中断");
+      } else {
+        setBadge("pcDot", "pcText", "warn", "连接中…");
+      }
+    };
+
+    // 统计：码率与帧率
+    if (pc.getStats) {
+      lastBytes = 0;
+      lastBytesAt = 0;
+      frames = 0;
+      lastFramesAt = 0;
+      statsTimer = setInterval(async () => {
+        if (!pc) return;
+        try {
+          const report = await pc.getStats();
+          report.forEach((r) => {
+            if (r.type === "inbound-rtp" && r.kind === "video") {
+              const now = r.timestamp;
+              if (lastBytesAt && r.bytesReceived !== undefined) {
+                const kbps = ((r.bytesReceived - lastBytes) * 8) / (now - lastBytesAt);
+                // 采样间隔太短时 now - lastBytesAt 可能为 0，算出来是 Infinity/NaN；
+                // 这一拍不更新，保留上次的值，避免闪成 "-"。
+                if (isFinite(kbps) && kbps >= 0) {
+                  $("stBitrate").textContent = kbps >= 1 ? Math.round(kbps) + " kbps" : "0 kbps";
+                }
+              }
+              if (r.bytesReceived !== undefined) {
+                lastBytes = r.bytesReceived;
+                lastBytesAt = now;
+                $("stBytes").textContent = (r.bytesReceived / 1024 / 1024).toFixed(1) + " MB";
+              }
+              if (r.framesDecoded !== undefined) {
+                if (lastFramesAt && now > lastFramesAt) {
+                  const fps = ((r.framesDecoded - frames) * 1000) / (now - lastFramesAt);
+                  if (fps > 0 && fps < 120) $("stFps").textContent = fps.toFixed(1);
+                }
+                frames = r.framesDecoded;
+                lastFramesAt = now;
+              }
+            }
+          });
+        } catch (_) {}
+      }, 1000);
+    }
+
+    return pc;
+  }
+
+  async function requestOffer() {
+    createPeer();
+    pendingOfferId = sendRpc("offer");
+    if (pendingOfferId === null) { closePeer(); return; }
+    overlay("已请求视频流，等待设备应答…");
+  }
+
+  /* 等 ICE 收集结束，最多 3 秒。libpeer 不做 trickle，answer 里必须带候选。 */
+  function waitForIceGathering(peer) {
+    if (peer.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        peer.removeEventListener("icegatheringstatechange", onChange);
+        clearTimeout(timer);
+        resolve();
+      };
+      const onChange = () => {
+        if (peer.iceGatheringState === "complete") done();
+      };
+      const timer = setTimeout(done, 3000);
+      peer.addEventListener("icegatheringstatechange", onChange);
+    });
+  }
+
+  function countCandidates(sdp) {
+    return ((sdp || "").match(/a=candidate:/g) || []).length;
+  }
+
+  async function onDeviceMessage(text) {
+    let msg;
+    try { msg = JSON.parse(text); } catch (_) { log("设备回复不是 JSON", "err"); return; }
+
+    if (msg.error) {
+      log("设备返回错误: " + JSON.stringify(msg.error), "err");
+      /*
+       * -32603 = Internal error，来自 src/peer_signaling.c 的 offer default 分支：
+       * 设备处在 CHECKING/CONNECTED，不接受新 offer。
+       *
+       * 两种可能：真有人在看，或者设备刚启动时处理了 broker 里残留的旧 offer
+       * （libpeer 用 cleanSession=false，client id 又固定，历史消息会被排队）。
+       * 后者很常见，所以这里自动补救一次：发 close 把设备推回 CLOSED
+       * （close 只改状态、不释放资源，且 CLOSED 正是可以接受新 offer 的状态），
+       * 等一会儿再重发 offer。只重试一次，避免真有人看时来回抢。
+       */
+      if (msg.error.code === -32603 && !staleRetried) {
+        staleRetried = true;
+        log("设备正忙，尝试重置一次…", "warn");
+        overlay("正在重置设备会话…");
+        closePeer();
+        sendRpc("close");
+        setTimeout(() => {
+          if (mqttClient && mqttClient.connected) {
+            requestOffer();
+          } else {
+            overlay("设备正忙，请稍后重试。");
+          }
+        }, 1200);
+      } else if (msg.error.code === -32603) {
+        overlay("设备正忙：请先关闭其他观看页面，再点「连接」。");
+        log("设备正忙，可能有其他页面正在观看", "warn");
+      } else {
+        overlay("设备拒绝了请求。");
+      }
+      return;
+    }
+
+    if (msg.id !== pendingOfferId) {
+      /*
+       * 不是本轮 offer 的回复：可能是 state 查询的结果，或 close 的应答。
+       * close 成功时 result 是空字符串（src/peer_signaling.c:225），
+       * 不能当成设备状态打出来。
+       */
+      if (typeof msg.result === "string" && msg.result.length > 0 && !msg.result.includes("v=")) {
+        log("设备状态: " + msg.result);
+      }
+      return;
+    }
+
+    if (typeof msg.result !== "string" || !msg.result.includes("v=")) {
+      log("设备回复不包含 SDP", "err");
+      overlay("设备没有返回有效的 SDP。");
+      return;
+    }
+
+    pendingOfferId = null;
+    log("收到设备 SDP（" + msg.result.length + " 字节）", "ok");
+
+    try {
+      await pc.setRemoteDescription({ type: "offer", sdp: msg.result });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await waitForIceGathering(pc);
+      log("已生成 answer（含 " + countCandidates(pc.localDescription.sdp) + " 个候选）", "ok");
+      sendRpc("answer", pc.localDescription.sdp);
+      // 已经连通时不要再盖遮罩：ontrack 可能已先一步把画面显示出来了。
+      if (pc.connectionState !== "connected") {
+        overlay("正在建立 P2P 连接…");
+      }
+    } catch (e) {
+      log("协商失败: " + e.message, "err");
+      overlay("SDP 协商失败：" + e.message);
+    }
+  }
+
+  /* -------------------------------------------------------------- 交互 */
+
+  $("connect").onclick = connect;
+  $("disconnect").onclick = disconnect;
+
+  $("unmute").onclick = () => {
+    const v = $("remote");
+    v.muted = !v.muted;
+    $("unmute").textContent = v.muted ? "开启声音" : "静音";
+  };
+
+  log("就绪。确认设备已启动，然后点「连接」。");
+})();
+</script>
+</body>
+</html>

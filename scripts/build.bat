@@ -288,7 +288,7 @@ if errorlevel 1 goto fail
 rem cmake --install covers install() rules: the library and public headers.
 rem Collect the example and test binaries too so out\ is a complete set.
 if not exist "%OUT_DIR%\bin" mkdir "%OUT_DIR%\bin"
-for /r "%BUILD_DIR%\examples" %%F in (sample.exe) do (
+for /r "%BUILD_DIR%\examples" %%F in (sample.exe ipc_demo.exe) do (
   if exist "%%F" copy /Y "%%F" "%OUT_DIR%\bin\" >nul
 )
 for /r "%BUILD_DIR%\tests" %%F in (test_*.exe) do (

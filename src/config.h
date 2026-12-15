@@ -67,8 +67,21 @@
 #define CONFIG_TLS_READ_TIMEOUT 3000
 #endif
 
+/*
+ * ICE keepalive on an established connection.
+ *
+ * Browsers rely on periodic STUN Binding exchange to keep a P2P path alive and
+ * will drop the ICE transport when nothing arrives for a while. With the
+ * interval at 0 (the previous default) libpeer never sends anything after
+ * connecting, so a browser-based peer reports the connection as failed roughly
+ * 15-20 seconds after it succeeds, even though media was flowing up to that
+ * point.
+ *
+ * 5 seconds is a common WebRTC keepalive period; the timeout gives three
+ * missed replies before the connection is declared closed.
+ */
 #ifndef CONFIG_STUN_KEEPALIVE_INTERVAL
-#define CONFIG_STUN_KEEPALIVE_INTERVAL 0
+#define CONFIG_STUN_KEEPALIVE_INTERVAL 5000
 #endif
 
 #ifndef CONFIG_STUN_KEEPALIVE_TIMEOUT
@@ -96,7 +109,6 @@
 #ifndef LOG_REDIRECT
 #define LOG_REDIRECT 0
 #endif
-
 // Disable MQTT and HTTP signaling
 // #define DISABLE_PEER_SIGNALING 1
 

@@ -1,5 +1,9 @@
 build
 
+# ffmpeg 的编译中间产物。真正的交付物是 third_party/ffmpeg-sdk（会被提交），
+# 这里只是重新构建 ffmpeg 时的工作目录，与机器环境相关，不入库。
+build_ffmpeg
+
 # Build outputs, local Python environments and editor scratch
 out
 .venv-win

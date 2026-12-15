@@ -121,8 +121,16 @@ int ice_candidate_from_description(IceCandidate* candidate, char* description, c
   addr_set_port(&candidate->addr, port);
 
   if (strstr(addrstring, "local") != NULL) {
-    if (mdns_resolve_addr(addrstring, &candidate->addr) == 0) {
-      LOGW("Failed to resolve mDNS address");
+    /*
+     * mdns_resolve_addr 成功返回 1、失败返回 0（见 src/mdns.c 末尾）。
+     *
+     * 这里原来写成 `== 0` 就报 "Failed to resolve" 并 return -1，判断是反的：
+     * 解析成功的候选会被丢掉，留下的反而是没解析出来的空地址。Chrome 默认只
+     * 发 .local 的 mDNS 候选，于是设备经常配不出可用的 candidate pair，
+     * 表现为 ICE 一直停在 checking、页面永远没有画面。
+     */
+    if (mdns_resolve_addr(addrstring, &candidate->addr) != 1) {
+      LOGW("Failed to resolve mDNS address: %s", addrstring);
       return -1;
     }
   } else if (addr_from_string(addrstring, &candidate->addr) == 0) {

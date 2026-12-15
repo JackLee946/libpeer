@@ -1,0 +1,20 @@
+# 二进制文件——绝不做文本换行转换。
+#
+# 仓库开着 core.autocrlf=true（Windows 上为了脚本方便），如果不显式声明，
+# 静态库、可执行文件会被当成文本处理，检出后内容被改写、链接直接失败。
+*.a       binary
+*.lib     binary
+*.dll     binary
+*.exe     binary
+*.pdb     binary
+*.obj     binary
+*.o       binary
+*.so      binary
+*.dylib   binary
+*.png     binary
+*.jpg     binary
+*.ico     binary
+*.min.js  -text
+
+# Shell 脚本必须以 LF 存放，否则在 Linux 上无法执行。
+*.sh      text eol=lf

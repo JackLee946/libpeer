@@ -449,7 +449,19 @@ void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp,
 
   agent_set_remote_description(&pc->agent, (char*)sdp);
   agent_update_candidate_pairs(&pc->agent);
-  if (pc->state == PEER_CONNECTION_NEW) {
+  /*
+   * 除了 NEW，也要能从"非活动"状态重新进入 CHECKING。
+   *
+   * 信令层的 offer 分发（peer_signaling.c 的 RPC_METHOD_OFFER 分支）把
+   * DISCONNECTED / FAILED / CLOSED 都当成可以接受新 offer 的状态，但这里
+   * 原来只认 NEW。于是观看页面关掉后连接进 CLOSED，设备虽然照常回了 SDP，
+   * 状态机却停在 CLOSED —— agent_connectivity_check 永远不会被调用，
+   * 表现为页面拿到 SDP、回了 answer，然后一直停在"正在建立 P2P 连接"。
+   *
+   * CONNECTED 有意排除：那代表已建立的会话，不该被新 offer 打断
+   * （peer_connection_set_local_description 也会提前返回）。
+   */
+  if (pc->state != PEER_CONNECTION_CONNECTED) {
     STATE_CHANGED(pc, PEER_CONNECTION_CHECKING);
   }
 }

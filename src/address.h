@@ -19,6 +19,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+/*
+ * mswsock.h 提供 SIO_UDP_CONNRESET（UDP socket 的 ICMP 错误上报开关）。
+ * 必须在 winsock2.h 之后、且不要定义 _WINSOCKAPI_，否则会退化成旧头文件。
+ */
+#include <mswsock.h>
 // Winsock declares the socket length parameter as int; provide the POSIX name
 // so the shared socket code compiles unchanged.
 #ifndef HAVE_SOCKLEN_T

@@ -20,6 +20,14 @@ void agent_clear_candidates(Agent* agent) {
   agent->local_candidates_count = 0;
   agent->remote_candidates_count = 0;
   agent->candidate_pairs_num = 0;
+  /*
+   * 这两个指针指向 candidate_pairs 数组内部，清空候选后必须一起置空。
+   * 否则新会话会被误认为“已经选定通路”（agent_update_candidate_pairs 在
+   * selected_pair 非空时会直接返回，不再重建候选对），也会让
+   * agent_connectivity_check 去读已经失效的 nominated_pair。
+   */
+  agent->selected_pair = NULL;
+  agent->nominated_pair = NULL;
 }
 
 int agent_create(Agent* agent) {
@@ -503,10 +511,30 @@ void agent_update_candidate_pairs(Agent* agent) {
   char local_addr_string[ADDRSTRLEN];
   char remote_addr_string[ADDRSTRLEN];
   int candidate_pairs_num = agent->candidate_pairs_num;
+  /*
+   * 如果已经选定了一条通路，就不要重建候选对。
+   *
+   * 这个函数每次调用都会把 candidate_pairs_num 归零重排，并把所有 pair 的
+   * state 重置成 FROZEN。而远端候选是陆续到达的（Chrome 会分批发多个
+   * mDNS 候选），第二批发来时重建会把已经 SUCCEEDED 的那一对一起清掉，
+   * selected_pair 随之失效 —— 已经连通、正在推流的会话被自己弄断。
+   *
+   * 实测到的时序就是：pairs 1 → connected → [dc] open → 收到第二个候选 →
+   * pairs 2（状态全丢）→ keepalive 超时 → closed。
+   *
+   * 已经有通路时保留现状；后续新增的候选可以在下次真正需要重连时再用。
+   */
+  if (agent->selected_pair != NULL) {
+    return;
+  }
   // Please set gather candidates before set remote description
   agent->candidate_pairs_num = 0;
   for (i = 0; i < agent->local_candidates_count; i++) {
     for (j = 0; j < agent->remote_candidates_count; j++) {
+      if (agent->candidate_pairs_num >= AGENT_MAX_CANDIDATE_PAIRS) {
+        LOGW("Too many candidate pairs, truncating");
+        break;
+      }
       if (agent->local_candidates[i].addr.family == agent->remote_candidates[j].addr.family) {
         agent->candidate_pairs[agent->candidate_pairs_num].local = &agent->local_candidates[i];
         agent->candidate_pairs[agent->candidate_pairs_num].remote = &agent->remote_candidates[j];
@@ -522,7 +550,9 @@ void agent_update_candidate_pairs(Agent* agent) {
     for (i = 0; i < agent->candidate_pairs_num; i++) {
       addr_to_string(&agent->candidate_pairs[i].local->addr, local_addr_string, sizeof(local_addr_string));
       addr_to_string(&agent->candidate_pairs[i].remote->addr, remote_addr_string, sizeof(remote_addr_string));
-      LOGI("[%d] %s > %s", i, local_addr_string, remote_addr_string);
+      LOGI("[%d] %s:%d > %s:%d", i,
+           local_addr_string, agent->candidate_pairs[i].local->addr.port,
+           remote_addr_string, agent->candidate_pairs[i].remote->addr.port);
     }
   }
 }

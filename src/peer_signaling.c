@@ -63,6 +63,9 @@ typedef struct PeerSignaling {
 
   PeerConnection* pc;
 
+  /* SUBACK 已收到。peer_signaling_mqtt_subscribe 用它确认订阅真的生效。 */
+  volatile int subscribed;
+
 } PeerSignaling;
 
 static PeerSignaling g_ps = {0};
@@ -383,6 +386,7 @@ static void peer_signaling_mqtt_event_cb(MQTTContext_t* mqtt_ctx,
 
       if (i == ncodes) {
         LOGI("MQTT Subscribe succeeded.");
+        g_ps.subscribed = 1;
       }
     } break;
     case MQTT_PACKET_TYPE_UNSUBACK:
@@ -466,11 +470,39 @@ static int peer_signaling_mqtt_subscribe(int subscribed) {
     return -1;
   }
 
-  status = MQTT_ProcessLoop(&g_ps.mqtt_ctx);
-
-  if (status != MQTTSuccess) {
-    LOGE("MQTT_ProcessLoop failed: Status=%s.", MQTT_Status_strerror(status));
-    return -1;
+  /*
+   * 等 SUBACK。
+   *
+   * 原来这里只调一次 MQTT_ProcessLoop：它在这次调用里只处理已经到达的数据，
+   * broker 的 SUBACK 稍晚一点到就没人再等了。订阅实际没生效，但函数照样
+   * 返回 0，上层以为已就绪。
+   *
+   * 后果是竞态：设备刚启动时页面就发 offer，broker 因为没有有效订阅直接丢弃
+   * （QoS 0），页面永远停在"等待设备应答"。
+   */
+  if (subscribed) {
+    int waited = 0;
+    g_ps.subscribed = 0;
+    while (!g_ps.subscribed && waited < 5000) {
+      status = MQTT_ProcessLoop(&g_ps.mqtt_ctx);
+      if (status != MQTTSuccess) {
+        LOGE("MQTT_ProcessLoop failed: Status=%s.", MQTT_Status_strerror(status));
+        return -1;
+      }
+      if (!g_ps.subscribed) {
+        ports_sleep_ms(10);
+        waited += 10;
+      }
+    }
+    if (!g_ps.subscribed) {
+      LOGW("SUBACK not received within %d ms", waited);
+    }
+  } else {
+    status = MQTT_ProcessLoop(&g_ps.mqtt_ctx);
+    if (status != MQTTSuccess) {
+      LOGE("MQTT_ProcessLoop failed: Status=%s.", MQTT_Status_strerror(status));
+      return -1;
+    }
   }
 
   return 0;

@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>libpeer test page</title>
+<!--
+  Self-contained signaling client for libpeer's MQTT transport.
+
+  It speaks the JSON-RPC 2.0 dialect implemented in src/peer_signaling.c:
+
+    page -> device   <id>/invoke   {"jsonrpc":"2.0","id":N,"method":"offer"}
+    device -> page   <id>/result   {"jsonrpc":"2.0","id":N,"result":"<sdp>"}
+    page -> device   <id>/invoke   {"jsonrpc":"2.0","id":N,"method":"answer","params":"<sdp>"}
+    page -> device   <id>/invoke   {"jsonrpc":"2.0","id":N,"method":"close"}
+    page -> device   <id>/invoke   {"jsonrpc":"2.0","id":N,"method":"state"}
+
+  libpeer replies to an offer with the whole SDP in one message (it does not
+  trickle), so the answer is applied with a single setRemoteDescription call.
+
+  Everything runs in the browser: open this file directly, or serve the
+  directory. No build step and no external assets.
+-->
+<script src="mqtt.min.js"></script>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; margin: 0; padding: 16px; max-width: 960px; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  fieldset { border: 1px solid #8884; border-radius: 8px; padding: 12px; margin: 0 0 12px; }
+  legend { padding: 0 6px; font-weight: 600; }
+  label { display: block; margin: 6px 0 2px; font-size: 12px; opacity: .8; }
+  input { width: 100%; box-sizing: border-box; padding: 6px 8px; font: inherit; font-family: ui-monospace, monospace; }
+  button { padding: 7px 14px; font: inherit; cursor: pointer; margin-right: 6px; }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 8px; align-items: end; }
+  .row > div { flex: 1; }
+  #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap;
+         height: 240px; overflow: auto; background: #8881; border-radius: 6px; padding: 8px; margin: 0; }
+  video { width: 100%; max-height: 360px; background: #000; border-radius: 6px; }
+  .muted { opacity: .65; font-size: 12px; }
+  #dc { max-height: 120px; overflow: auto; font-family: ui-monospace, monospace; font-size: 12px; }
+  .ok { color: #2a8; } .err { color: #d44; }
+</style>
+</head>
+<body>
+
+<h1>libpeer test page</h1>
+<p class="muted">
+  Device side: <code>./out/bin/sample -u mqtt://BROKER:PORT/public/DEVICE_ID</code>
+  &nbsp;or&nbsp; <code>mqtts://BROKER:PORT/public/DEVICE_ID</code>.
+  The device must subscribe to the same topic path shown below.
+</p>
+
+<fieldset>
+  <legend>Signaling</legend>
+  <div class="row">
+    <div>
+      <label for="broker">MQTT broker URL (browser uses its WebSocket endpoint)</label>
+      <input id="broker" value="wss://broker.emqx.io:8084/mqtt">
+    </div>
+  </div>
+  <label for="deviceId">Device / channel id</label>
+  <div class="row">
+    <div><input id="deviceId"></div>
+    <button id="regen" title="Generate a new id">Regenerate</button>
+    <button id="connect">Connect</button>
+    <button id="disconnect" disabled>Disconnect</button>
+  </div>
+  <p class="muted" id="topics"></p>
+  <p class="muted">Device command:
+    <code id="deviceUrl"></code>
+  </p>
+</fieldset>
+
+<fieldset>
+  <legend>Media</legend>
+  <div style="margin-bottom:8px">
+    <label style="display:inline-block; margin-right:16px">
+      <input type="checkbox" id="wantVideo" checked style="width:auto"> receive video (H.264)
+    </label>
+    <label style="display:inline-block">
+      <input type="checkbox" id="wantAudio" checked style="width:auto"> receive audio
+    </label>
+  </div>
+  <div><video id="remote" autoplay playsinline muted></video></div>
+  <label>Audio is muted on this page; unmute to listen.</label>
+  <div style="margin-top:8px">
+    <button id="mute">Unmute audio</button>
+  </div>
+</fieldset>
+
+<fieldset>
+  <legend>DataChannel</legend>
+  <div style="margin-bottom:8px">
+    <input id="msg" placeholder="message to send" style="width:60%; display:inline-block">
+    <button id="send">Send</button>
+    <button id="ping">Send ping</button>
+  </div>
+  <div id="dc" class="muted">(no messages)</div>
+</fieldset>
+
+<fieldset>
+  <legend>Log</legend>
+  <pre id="log"></pre>
+</fieldset>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const logEl = $("log");
+  const dcEl = $("dc");
+
+  let mqttClient = null;
+  let pc = null;
+  let invokeTopic = "";
+  let resultTopic = "";
+  let rpcId = 0;
+  let pendingOfferId = null;
+  let dcMessages = 0;
+
+  /*
+   * The MQTT topic path shared with the device. libpeer uses everything after
+   * the host as the path, so "mqtts://broker/public/<id>" makes the device
+   * listen on "/public/<id>/invoke". Keep these two in step or nothing connects.
+   */
+  const topicPrefix = "/public/";
+  const deviceUrl = "mqtts://broker.emqx.io/public/";
+
+  function log(msg, cls) {
+    const t = new Date().toISOString().slice(11, 23);
+    const line = document.createElement("span");
+    line.textContent = `[${t}] ${msg}\n`;
+    if (cls) line.className = cls;
+    logEl.appendChild(line);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function randomId() {
+    // Short, URL and MQTT-topic safe.
+    const a = new Uint8Array(8);
+    crypto.getRandomValues(a);
+    return Array.from(a, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function refreshTopics() {
+    const id = $("deviceId").value.trim();
+    /*
+     * libpeer derives its topics from the URL path: peer_signaling_connect()
+     * publishes to "<path>/result" and subscribes to "<path>/invoke", where
+     * <path> is everything after the host. With a device URL of
+     * mqtts://broker/public/<id> the path is "/public/<id>", so the topics must
+     * carry the same prefix. Getting this wrong is silent: the device simply
+     * never receives anything.
+     */
+    const path = topicPrefix + id;
+    invokeTopic = path + "/invoke";
+    resultTopic = path + "/result";
+    $("topics").textContent = id
+      ? `publish to ${invokeTopic} · subscribe ${resultTopic}`
+      : "choose an id to see the topics";
+    $("deviceUrl").textContent = id ? deviceUrl + id : "";
+  }
+
+  function setConnected(connected) {
+    $("connect").disabled = connected;
+    $("disconnect").disabled = !connected;
+    $("broker").disabled = connected;
+    $("deviceId").disabled = connected;
+    $("regen").disabled = connected;
+  }
+
+  /* ---------------------------------------------------------------- MQTT */
+
+  function connect() {
+    const id = $("deviceId").value.trim();
+    if (!id) { log("device id is empty", "err"); return; }
+
+    const url = $("broker").value.trim();
+    log(`connecting to ${url}`);
+    setConnected(true);
+
+    mqttClient = mqtt.connect(url, {
+      clientId: "libpeer-web-" + randomId(),
+      clean: true,
+      reconnectPeriod: 3000,
+      connectTimeout: 8000,
+    });
+
+    mqttClient.on("connect", () => {
+      log("mqtt connected", "ok");
+      mqttClient.subscribe(resultTopic, { qos: 0 }, (err) => {
+        if (err) { log("subscribe failed: " + err.message, "err"); return; }
+        log(`subscribed ${resultTopic}`, "ok");
+        // Offer as soon as the result topic is live, otherwise the answer could
+        // be published before we are listening for it.
+        requestOffer();
+      });
+    });
+
+    mqttClient.on("message", (topic, payload) => {
+      if (topic !== resultTopic) return;
+      const text = payload.toString("utf8");
+      log("<- " + (text.length > 300 ? text.slice(0, 300) + "…" : text));
+      onDeviceMessage(text);
+    });
+
+    mqttClient.on("error", (e) => log("mqtt error: " + e.message, "err"));
+    mqttClient.on("reconnect", () => log("mqtt reconnecting…"));
+    mqttClient.on("close", () => log("mqtt closed"));
+  }
+
+  function disconnect() {
+    closePeer();
+    if (mqttClient) {
+      try { mqttClient.end(true); } catch (_) {}
+      mqttClient = null;
+    }
+    setConnected(false);
+    log("disconnected");
+  }
+
+  function sendRpc(method, params) {
+    if (!mqttClient || !mqttClient.connected) { log("not connected to broker", "err"); return null; }
+    const id = ++rpcId;
+    const req = { jsonrpc: "2.0", id, method };
+    if (params !== undefined) req.params = params;
+    mqttClient.publish(invokeTopic, JSON.stringify(req), { qos: 0 });
+    log(`-> ${method} (id ${id})`);
+    return id;
+  }
+
+  /* ------------------------------------------------------------- WebRTC */
+
+  function closePeer() {
+    if (pc) {
+      try { pc.close(); } catch (_) {}
+      pc = null;
+    }
+    $("remote").srcObject = null;
+    pendingOfferId = null;
+  }
+
+  function bindDataChannel(ch, how) {
+    log(`datachannel ${how}: ${ch.label || "(no label)"}`);
+    ch.onmessage = (m) => {
+      dcMessages++;
+      dcEl.classList.remove("muted");
+      dcEl.textContent = `#${dcMessages} ${typeof m.data === "string" ? m.data : "[binary " + m.data.byteLength + "B]"}`;
+      log(`dc: ${typeof m.data === "string" ? m.data : "[binary]"}`);
+    };
+    ch.onopen = () => {
+      window.__libpeerDC = ch;
+      log(`dc open (${ch.label || "unnamed"})`, "ok");
+    };
+    ch.onclose = () => log("dc closed");
+  }
+
+  function createPeer() {
+    closePeer();
+
+    /*
+     * Receiving only: the device sends media, this page just plays it. Offers
+     * need at least one m-line though, so a DataChannel is always created. That
+     * also gives the page a control channel for the ping/pong test.
+     *
+     * Answer m-lines must appear in the same order as the offer's. libpeer emits
+     * them as video, audio, then application, so the offer is built the same
+     * way: add the transceivers first, the data channel last.
+     */
+    pc = new RTCPeerConnection({ iceServers: [] });
+
+    const wantVideo = $("wantVideo").checked;
+    const wantAudio = $("wantAudio").checked;
+
+    if (wantVideo) {
+      pc.addTransceiver("video", { direction: "recvonly" });
+    }
+    if (wantAudio) {
+      pc.addTransceiver("audio", { direction: "recvonly" });
+    }
+
+    const ch = pc.createDataChannel("libpeer-web", { ordered: true });
+    bindDataChannel(ch, "created by page");
+
+    pc.ontrack = (ev) => {
+      const stream = ev.streams[0] || new MediaStream([ev.track]);
+      $("remote").srcObject = stream;
+      log(`track received: ${ev.track.kind}`, "ok");
+    };
+
+    pc.ondatachannel = (ev) => {
+      bindDataChannel(ev.channel, "opened by device");
+    };
+
+    pc.onconnectionstatechange = () => {
+      log(`peer connection: ${pc.connectionState}`,
+          pc.connectionState === "connected" ? "ok"
+        : pc.connectionState === "failed" ? "err" : null);
+    };
+
+    // libpeer sends candidates inside the SDP it returns with the offer reply,
+    // so trickle ICE is not required. Forward them anyway in case a future
+    // version streams them.
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate) return;
+      log("local candidate (ignored; device does not trickle)");
+    };
+
+    return pc;
+  }
+
+  /*
+   * libpeer is always the offerer. Sending {"method":"offer"} asks the device to
+   * build its own SDP; the reply carries that SDP in "result", and the device
+   * waits for the page to answer it. So this page creates an answer, not an
+   * offer, and the device's SDP is applied as the remote *offer*.
+   */
+  async function requestOffer() {
+    createPeer();
+    pendingOfferId = sendRpc("offer");
+    if (pendingOfferId === null) { closePeer(); return; }
+    log("offer requested, waiting for the device's SDP…");
+  }
+
+  async function onDeviceMessage(text) {
+    let msg;
+    try { msg = JSON.parse(text); } catch (_) { log("response is not JSON", "err"); return; }
+
+    if (msg.error) {
+      log(`device error: ${JSON.stringify(msg.error)}`, "err");
+      return;
+    }
+
+    if (msg.id !== pendingOfferId) {
+      // A "state" reply or a late message from an earlier session.
+      if (typeof msg.result === "string" && msg.result.length && !msg.result.includes("v=")) {
+        log("device reported: " + msg.result);
+      }
+      return;
+    }
+
+    if (typeof msg.result !== "string" || !msg.result.includes("v=")) {
+      log("device reply does not look like SDP", "err");
+      return;
+    }
+
+    pendingOfferId = null;
+
+    try {
+      await pc.setRemoteDescription({ type: "offer", sdp: msg.result });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      log("answer created", "ok");
+      sendRpc("answer", pc.localDescription.sdp);
+    } catch (e) {
+      log("negotiation failed: " + e.message, "err");
+    }
+  }
+
+  /* --------------------------------------------------------------- wiring */
+
+  $("regen").onclick = () => { $("deviceId").value = randomId(); refreshTopics(); };
+  $("deviceId").oninput = refreshTopics;
+  $("connect").onclick = connect;
+  $("disconnect").onclick = disconnect;
+
+  $("mute").onclick = () => {
+    const v = $("remote");
+    v.muted = !v.muted;
+    $("mute").textContent = v.muted ? "Unmute audio" : "Mute audio";
+  };
+
+  $("send").onclick = () => {
+    const ch = window.__libpeerDC;
+    if (!ch || ch.readyState !== "open") { log("no open datachannel", "err"); return; }
+    const text = $("msg").value;
+    if (!text) return;
+    ch.send(text);
+    log(`dc -> ${text}`);
+  };
+
+  $("ping").onclick = () => {
+    const ch = window.__libpeerDC;
+    if (!ch || ch.readyState !== "open") { log("no open datachannel", "err"); return; }
+    ch.send("ping");
+    log("dc -> ping");
+  };
+
+  // Shareable link: ?id=... pre-fills the channel id.
+  const params = new URLSearchParams(location.search);
+  $("deviceId").value = params.get("id") || randomId();
+  refreshTopics();
+  setConnected(false);
+  log("ready — start the device, then press Connect");
+})();
+</script>
+</body>
+</html>
